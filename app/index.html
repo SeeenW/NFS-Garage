@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NFS GARAGE · 集结改装工坊</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230d0f13'/%3E%3Cpath d='M10 42l6-20h10l4 11 4-11h10l6 20h-8l-3-10-5 12h-8l-5-12-3 10z' fill='%23ff5b1f'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/css/style.css" />
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "/static/vendor/three/build/three.module.js",
+      "three/addons/": "/static/vendor/three/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <div class="brand" id="brand">
+      <div class="brand-mark">
+        <svg viewBox="0 0 44 28" width="44" height="28" aria-hidden="true">
+          <path d="M2 22 L8 6 H15 L18.5 15 L22 6 H29 L35 22 H28.5 L25.5 13.5 L22 22 H16.5 L13 13.5 L10 22 Z" fill="currentColor"/>
+          <path d="M31 6 H38 L42 22 H35.5 Z" fill="currentColor" opacity=".55"/>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <div class="brand-title">NFS <span>GARAGE</span></div>
+        <div class="brand-sub">极品飞车集结 · 车辆预览与改装工坊</div>
+      </div>
+    </div>
+
+    <div class="topbar-center">
+      <div class="car-title-wrap">
+        <div class="eyebrow">当前车辆 / CURRENT BUILD</div>
+        <div class="car-title-row">
+          <h1 id="topCarName">正在读取车库…</h1>
+          <span id="topCarFolder" class="folder-pill"></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <button class="btn ghost" id="btnRefresh" title="重新扫描资源目录，自动发现新增车辆或套件">
+        <svg viewBox="0 0 24 24" width="16" height="16"><path d="M20 11a8 8 0 10-2.3 6.3M20 5v6h-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        刷新车库
+      </button>
+      <button class="btn primary" id="btnExport">
+        <svg viewBox="0 0 24 24" width="17" height="17"><path d="M12 3v12m0 0l-4.5-4.5M12 15l4.5-4.5M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        导入 Blender
+      </button>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <!-- left: garage -->
+    <aside class="sidebar">
+      <div class="panel-head">
+        <div>
+          <div class="eyebrow">GARAGE / 车库</div>
+          <h2>车辆列表 <span id="carCount" class="count-badge">0</span></h2>
+        </div>
+      </div>
+      <div class="car-list" id="carList"></div>
+      <div class="sidebar-foot">
+        <div class="hint-card">
+          <div class="hint-title"><span class="dot"></span> 自动识别新车辆</div>
+          <p>把新车文件夹放进资源根目录后，点击顶部「刷新车库」即可自动加入列表；支持 <code>FullStock</code>、<code>Tuning</code>、<code>Animation</code> 以及通用轮毂轮胎目录。</p>
+        </div>
+      </div>
+    </aside>
+
+    <!-- center: viewport -->
+    <main class="stage-wrap">
+      <div class="stage" id="stage">
+        <canvas id="gl"></canvas>
+        <div class="stage-vignette"></div>
+        <div class="stage-top">
+          <div class="paint-chip-wrap">
+            <span class="live-dot"></span>
+            <span id="stageBuildTag">原厂状态</span>
+          </div>
+          <div class="view-buttons">
+            <button class="view-btn active" data-view="front" title="前 45°">前 45°</button>
+            <button class="view-btn" data-view="side" title="侧面">侧面</button>
+            <button class="view-btn" data-view="rear" title="后 45°">后 45°</button>
+            <button class="view-btn" data-view="top" title="俯视">俯视</button>
+            <span class="view-sep"></span>
+            <button class="view-btn icon" id="btnAutoRotate" title="自动旋转展示">
+              <svg viewBox="0 0 24 24" width="16" height="16"><path d="M20 12a8 8 0 11-2.3-5.6M20 4v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <button class="view-btn icon" id="btnResetView" title="重置镜头">
+              <svg viewBox="0 0 24 24" width="16" height="16"><circle cx="12" cy="12" r="7" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="2" fill="currentColor"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="stage-loading" id="stageLoading">
+          <div class="spinner"></div>
+          <div class="loading-text" id="stageLoadingText">正在加载车辆部件…</div>
+        </div>
+
+        <div class="anim-bar" id="animBar" hidden>
+          <button class="anim-play" id="animPlay" title="播放 / 暂停（空格）" aria-label="播放或暂停">▶</button>
+          <select id="animSelect" class="anim-select" title="选择动画"></select>
+          <input type="range" id="animScrub" class="anim-scrub" min="0" max="1000" step="1" value="0" aria-label="动画时间轴" />
+          <span class="anim-time" id="animTime">0.00 / 0.00s</span>
+          <select id="animSpeed" class="anim-speed" title="播放速度">
+            <option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option>
+          </select>
+          <label class="anim-loop" title="循环播放"><input type="checkbox" id="animLoop" checked /><span>循环</span></label>
+          <button class="anim-tune-btn" id="animTuneBtn" title="动画旋转轴修正（可保存并随 Blender 导出）">轴修正</button>
+        </div>
+
+        <div class="anim-tune" id="animTune" hidden>
+          <div class="tune-head">
+            <b>动画变换修正</b><span class="tune-target" id="tuneTarget">—</span><span class="tune-saved" id="tuneSaved"></span>
+          </div>
+          <div class="tune-row">
+            <span class="tune-lab">整体</span>
+            <button class="tune-btn" data-tune="invert">整体反向</button>
+            <button class="tune-btn subtle" data-tune="reset">恢复默认</button>
+            <span class="tune-map">当前映射：<code id="tuneMap">X←+X · Y←+Y · Z←+Z</code></span>
+          </div>
+          <div class="tune-row">
+            <span class="tune-lab">轴分量翻转</span>
+            <label class="tune-chk"><input type="checkbox" data-tune-flip="0" /> X 翻转</label>
+            <label class="tune-chk"><input type="checkbox" data-tune-flip="1" /> Y 翻转</label>
+            <label class="tune-chk"><input type="checkbox" data-tune-flip="2" /> Z 翻转</label>
+          </div>
+          <div class="tune-row">
+            <span class="tune-lab">轴对调</span>
+            <button class="tune-btn" data-tune-swap="01">X ↔ Y</button>
+            <button class="tune-btn" data-tune-swap="12">Y ↔ Z</button>
+            <button class="tune-btn" data-tune-swap="02">X ↔ Z</button>
+          </div>
+          <div class="tune-note">X=车长方向、Y=上下、Z=左右。每次点击立即保存，预览与 Blender 导出都使用当前映射；修改自动按当前车型和动画记忆。</div>
+        </div>
+
+        <div class="stage-bottom">
+          <div class="stat-chips">
+            <div class="stat-chip"><span class="k">LOD0 面数</span><span class="v" id="statTris">—</span></div>
+            <div class="stat-chip"><span class="k">装配部件</span><span class="v" id="statParts">—</span></div>
+            <div class="stat-chip"><span class="k">轮组规格</span><span class="v" id="statWheels">—</span></div>
+            <div class="stat-chip"><span class="k">Blender 动画</span><span class="v" id="statAnims">—</span></div>
+          </div>
+          <div class="stage-tip">左键拖拽旋转 · 滚轮缩放 · 右键平移</div>
+        </div>
+
+        <div class="stage-badge" id="stageBadge">
+          <span class="badge-paint" id="badgePaint"></span>
+          <span id="badgeText">—</span>
+        </div>
+      </div>
+      <div class="build-strip" id="buildStrip"></div>
+    </main>
+
+    <!-- right: configurator -->
+    <aside class="config-panel">
+      <div class="tabs" id="tabs">
+        <button class="tab active" data-tab="parts">外观套件</button>
+        <button class="tab" data-tab="wheels">轮毂轮胎</button>
+        <button class="tab" data-tab="presets">配装存档</button>
+      </div>
+      <div class="tab-body" id="tabBody"></div>
+    </aside>
+  </div>
+</div>
+
+<!-- Export modal -->
+<div class="modal-backdrop" id="modalBackdrop" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal-head">
+      <div>
+        <div class="eyebrow">BLENDER PIPELINE</div>
+        <h3 id="modalTitle">导入 Blender</h3>
+      </div>
+      <button class="icon-btn" id="modalClose" aria-label="关闭">✕</button>
+    </div>
+    <div class="modal-body" id="modalBody"></div>
+  </div>
+</div>
+
+<div class="toast-wrap" id="toastWrap"></div>
+
+<script type="module" src="/static/js/app.js"></script>
+</body>
+</html>

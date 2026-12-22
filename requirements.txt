@@ -1,0 +1,2 @@
+# NFS Garage runtime dependency (HTTP server and Blender addon use the standard library only)
+pillow>=9.0

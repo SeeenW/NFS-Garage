@@ -1,0 +1,1217 @@
+# -*- coding: utf-8 -*-
+"""NFS Garage local server (pure Python standard library, no extra dependencies).
+
+Run:  python server.py [--port 47800] [--no-browser]
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import copy
+import datetime
+import json
+import math
+import mimetypes
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.parse
+import uuid
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import scanner
+from materials import convert_texture, convert_derived, derive_glass, ensure_carbon_texture, CARBON_SRC
+from scanner import derive_outer
+
+PROGRAM_DIR = Path(__file__).resolve().parent
+DEFAULT_WORKSPACE = PROGRAM_DIR.parent
+WORKSPACE = DEFAULT_WORKSPACE
+PREFERRED_BLENDER = None
+APP_DIR = PROGRAM_DIR / "app"
+CONFIG_DIR = PROGRAM_DIR / "configs"
+EXPORT_DIR = PROGRAM_DIR / "exports"
+CACHE_DIR = PROGRAM_DIR / "cache"
+TEX_CACHE = CACHE_DIR / "tex"
+
+for d in (CONFIG_DIR, EXPORT_DIR, CACHE_DIR, TEX_CACHE):
+    d.mkdir(parents=True, exist_ok=True)
+
+STATE = {"manifests": {}, "cars": [], "indexedAt": None, "indexError": None}
+STATE_LOCK = threading.RLock()
+PRESET_LOCK = threading.Lock()
+ANIM_OV_FILE = CONFIG_DIR / "anim_overrides.json"
+ANIM_OV_LOCK = threading.Lock()
+JOBS = {}
+JOBS_LOCK = threading.Lock()
+
+SLOT_DEFAULT_LABELS = scanner.SLOT_LABELS
+SIDE_BLENDER = None
+
+
+def resolve_workspace(cli_value=None):
+    """Resolve the resource workspace directory (portable, no hard-coded absolute paths).
+
+    Priority: --workspace CLI > NFS_WORKSPACE env > workspace.txt next to server.py > parent dir.
+    Relative paths (CLI / env / file) are resolved against the NFS_Garage program directory.
+    """
+    raw = (cli_value or "").strip() or (os.environ.get("NFS_WORKSPACE") or "").strip()
+    if not raw:
+        wf = PROGRAM_DIR / "workspace.txt"
+        if wf.is_file():
+            try:
+                for line in wf.read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if line and not line.startswith("#"):
+                        raw = line
+                        break
+            except OSError:
+                pass
+    if raw:
+        p = Path(os.path.expandvars(raw)).expanduser()
+        if not p.is_absolute():
+            p = PROGRAM_DIR / p
+        return p.resolve()
+    return DEFAULT_WORKSPACE.resolve()
+
+
+# ---------------------------------------------------------------------------
+# Library index / manifests
+# ---------------------------------------------------------------------------
+def reindex():
+    t0 = time.time()
+    cars = scanner.discover_cars(WORKSPACE)
+    manifests = {}
+    out_cars = []
+    for c in cars:
+        try:
+            m = scanner.build_manifest(c, WORKSPACE)
+            manifests[c["id"]] = m
+            out_cars.append(_car_summary(c, m))
+        except Exception:
+            traceback.print_exc()
+            out_cars.append(dict(c, stats=None, error="索引失败"))
+    with STATE_LOCK:
+        STATE["manifests"] = manifests
+        STATE["cars"] = out_cars
+        STATE["indexedAt"] = datetime.datetime.now().isoformat(timespec="seconds")
+        STATE["indexError"] = None
+    print("[garage] indexed %d cars in %.2fs" % (len(cars), time.time() - t0), flush=True)
+
+
+def _car_summary(car, m):
+    d = dict(car)
+    d["stats"] = m["stats"]
+    d["defaultPaintColor"] = m["car"]["defaultPaintColor"]
+    d["kits"] = [{"id": k["id"], "label": k["label"]} for k in m["kits"]]
+    d["flags"] = {
+        "wheels": bool(m["wheels"]["available"]),
+        "animations": m["stats"]["carAnimations"] > 0,
+        "complete": bool(m["wheels"]["available"] and m["wheels"]["disk"] and m["skeleton"]["rootGltf"]),
+    }
+    d["preview"] = m["car"]["preview"]
+    return d
+
+
+def load_anim_overrides():
+    try:
+        if ANIM_OV_FILE.is_file():
+            data = json.loads(ANIM_OV_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def save_anim_overrides(data):
+    ANIM_OV_LOCK.acquire()
+    try:
+        tmp = ANIM_OV_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, ANIM_OV_FILE)
+    finally:
+        ANIM_OV_LOCK.release()
+
+
+def _valid_rot_override(perm, signs):
+    try:
+        p = [int(x) for x in (perm or [])]
+        s = [int(x) for x in (signs or [])]
+    except Exception:
+        return None
+    if sorted(p) != [0, 1, 2] or len(s) != 3 or any(x not in (-1, 1) for x in s):
+        return None
+    return {"perm": p, "signs": s}
+
+
+def apply_anim_overrides(car_id, m):
+    """Attach per-animation rotation transform (auto default + saved user override) to a manifest."""
+    if not m:
+        return m
+    data = load_anim_overrides()
+    per = data.get(car_id) if isinstance(data.get(car_id), dict) else {}
+    for a in m.get("animations", []):
+        if "autoRotPerm" not in a:
+            a["autoRotPerm"] = list(a.get("rotPerm") or [0, 2, 1])
+            a["autoRotSigns"] = list(a.get("rotSigns") or ([1, 1, 1] if a.get("flipRotation") else [-1, -1, -1]))
+        a["rotPerm"] = list(a["autoRotPerm"])
+        a["rotSigns"] = list(a["autoRotSigns"])
+        ov = per.get(a["id"])
+        valid = _valid_rot_override(ov.get("perm"), ov.get("signs")) if isinstance(ov, dict) else None
+        if valid:
+            a["rotPerm"] = valid["perm"]
+            a["rotSigns"] = valid["signs"]
+            a["override"] = True
+        else:
+            a["override"] = False
+    return m
+
+
+def get_manifest(car_id):
+    with STATE_LOCK:
+        m = STATE["manifests"].get(car_id)
+    if m:
+        apply_anim_overrides(car_id, m)
+    return m
+
+
+# ---------------------------------------------------------------------------
+# Config validation
+# ---------------------------------------------------------------------------
+def _f(v, default, lo, hi):
+    try:
+        x = float(v)
+    except Exception:
+        return default
+    return max(lo, min(hi, x))
+
+
+def _vsub(a, b):
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _vcross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def _vdot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _vnorm(a):
+    l = math.sqrt(_vdot(a, a))
+    return (a[0] / l, a[1] / l, a[2] / l) if l > 1e-12 else None
+
+
+def solve_ground_pose(points):
+    """Rigid resting pose for the tyre contact points on the ground plane y = 0 (glTF frame).
+
+    ``points``: the four tyre-bottom contact points in the car frame (metres, y up).
+    The car rests on the lower supporting plane through 3+ contacts, like a real car
+    standing on its tyres: returns ``{"quat": [x, y, z, w], "translation": [0, ty, 0]}``
+    such that world = R(quat) * p + translation maps that plane onto y = 0.  Larger rear
+    tyres (or a lower front ride height) therefore pitch the car naturally, and left/right
+    differences roll it.  Kept in sync with ``solveGroundPose()`` in app/js/app.js.
+    """
+    pts = [(float(p[0]), float(p[1]), float(p[2])) for p in points]
+    n = len(pts)
+    if n < 3:
+        ty = -min((p[1] for p in pts), default=0.0)
+        return {"quat": [0.0, 0.0, 0.0, 1.0], "translation": [0.0, round(ty, 6), 0.0]}
+    centroid = (sum(p[0] for p in pts) / n, sum(p[1] for p in pts) / n, sum(p[2] for p in pts) / n)
+    best = None
+    for i in range(n):
+        for j in range(i + 1, n):
+            for k in range(j + 1, n):
+                nn = _vnorm(_vcross(_vsub(pts[j], pts[i]), _vsub(pts[k], pts[i])))
+                if nn is None:
+                    continue
+                sgn = 1.0
+                if nn[1] < 0:
+                    nn = (-nn[0], -nn[1], -nn[2])
+                    sgn = -1.0
+                if nn[1] < 1e-9:
+                    continue
+                d = _vdot(nn, pts[i])
+                ok, touching, max_above = True, 0, -1e9
+                for m in range(n):
+                    r = _vdot(nn, pts[m]) - d
+                    if r < -1e-7:
+                        ok = False
+                        break
+                    if r > max_above:
+                        max_above = r
+                    if abs(r) <= 2e-4:
+                        touching += 1
+                if not ok or touching < 3:
+                    continue
+                # stability: centroid projected onto the plane should lie inside the contact triangle
+                h = _vdot(nn, centroid) - d
+                proj = (centroid[0] - nn[0] * h, centroid[1] - nn[1] * h, centroid[2] - nn[2] * h)
+                inside = True
+                for a, b in ((i, j), (j, k), (k, i)):
+                    e = _vsub(pts[b], pts[a])
+                    en = _vnorm(_vcross(nn, e))
+                    # flipping nn to point up reverses the triangle winding -> restore sign with sgn
+                    if en is not None and sgn * _vdot(_vsub(proj, pts[a]), en) < -1e-6:
+                        inside = False
+                        break
+                tilt = math.acos(max(-1.0, min(1.0, nn[1])))
+                key = (0 if inside else 1, round(max_above, 5), tilt)
+                if best is None or key < best[0]:
+                    best = (key, nn)
+    nn = best[1] if best else (0.0, 1.0, 0.0)
+    ax = _vcross(nn, (0.0, 1.0, 0.0))
+    s = math.sqrt(_vdot(ax, ax))
+    c = _vdot(nn, (0.0, 1.0, 0.0))
+    if s < 1e-9:
+        q = [0.0, 0.0, 0.0, 1.0]
+        Rm = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    else:
+        ax = _vnorm(ax)
+        ang = math.atan2(s, c)
+        sn = math.sin(ang * 0.5)
+        q = [ax[0] * sn, ax[1] * sn, ax[2] * sn, math.cos(ang * 0.5)]
+        x, y, z = ax
+        ca, sa, t = math.cos(ang), math.sin(ang), 1.0 - math.cos(ang)
+        Rm = [[t * x * x + ca, t * x * y - sa * z, t * x * z + sa * y],
+              [t * x * y + sa * z, t * y * y + ca, t * y * z - sa * x],
+              [t * x * z - sa * y, t * y * z + sa * x, t * z * z + ca]]
+    min_y = min(Rm[1][0] * p[0] + Rm[1][1] * p[1] + Rm[1][2] * p[2] for p in pts)
+    return {"quat": [round(v, 7) for v in q], "translation": [0.0, round(-min_y, 6), 0.0]}
+
+
+def kit_track_offsets(m, parts_cfg):
+    """Extra outward wheel offset per axle implied by the selected body kits (metres)."""
+    out = {"front": 0.0, "rear": 0.0}
+    for sid in ("base", "front_kit", "rear_kit"):
+        slot = next((sl for sl in m.get("slots", []) if sl["id"] == sid), None)
+        if not slot:
+            continue
+        oid = (parts_cfg or {}).get(sid)
+        opt = next((o for o in slot["options"] if o["id"] == oid), None)
+        to = (opt or {}).get("trackOffset") or {}
+        for ax in ("front", "rear"):
+            if sid == "front_kit" and ax != "front":
+                continue
+            if sid == "rear_kit" and ax != "rear":
+                continue
+            out[ax] += float(to.get(ax) or 0.0)
+    return out
+
+
+def sanitize_config(m, cfg):
+    m = copy.deepcopy(m)
+    d = m["defaultConfig"]
+    cfg = cfg if isinstance(cfg, dict) else {}
+    out = {"parts": {}, "paint": d["paint"], "wheels": copy.deepcopy(d["wheels"])}
+
+    # parts
+    src_parts = cfg.get("parts") if isinstance(cfg.get("parts"), dict) else {}
+    for slot in m["slots"]:
+        ids = {o["id"] for o in slot["options"]}
+        val = src_parts.get(slot["id"])
+        if val == "__none__" and not slot["required"]:
+            out["parts"][slot["id"]] = "__none__"
+        elif val in ids:
+            out["parts"][slot["id"]] = val
+        else:
+            out["parts"][slot["id"]] = slot["stock"]
+
+    # paint
+    paint = str(cfg.get("paint") or d["paint"])
+    if not re.match(r"^#[0-9a-fA-F]{6}$", paint):
+        paint = d["paint"]
+    out["paint"] = paint.lower()
+
+    # wheels
+    sw = cfg.get("wheels") if isinstance(cfg.get("wheels"), dict) else {}
+    dw = d["wheels"]
+    wh = m["wheels"]
+
+    def pick(lst, val, default):
+        ids = [o["id"] for o in lst] if lst else []
+        return val if val in ids else default
+
+    hub = pick(wh["hubs"], sw.get("hub"), dw["hub"])
+    if hub is None and wh["hubs"]:
+        hub = wh["hubs"][0]["id"]
+    tyre = pick(wh["tyres"], sw.get("tyre"), dw["tyre"])
+    brake = pick(wh["brakes"], sw.get("brake"), dw["brake"])
+    if brake is None and wh["brakes"]:
+        brake = wh["brakes"][0]["id"]
+
+    def dims(src, fallback):
+        """Real-world wheel spec: rim inch, section width mm, aspect ratio % -> derived outer diameter."""
+        src = src if isinstance(src, dict) else {}
+        rim = round(_f(src.get("rim"), fallback["rim"], 13.0, 27.0), 2)
+        width = int(round(_f(src.get("width"), fallback["width"], 175, 415)))
+        if "aspect" in src:
+            aspect = _f(src.get("aspect"), fallback.get("aspect", 38.0), 15.0, 75.0)
+        elif "outer" in src and src.get("outer") is not None:
+            # legacy presets stored only rim/outer/width -> recover the sidewall aspect ratio
+            outer_old = _f(src.get("outer"), fallback.get("outer", rim + 6.0), rim + 1.0, 42.0)
+            aspect = ((outer_old - rim) * 25.4 * 0.5) / max(1.0, float(width)) * 100.0
+        else:
+            aspect = fallback.get("aspect", 38.0)
+        aspect = round(max(15.0, min(75.0, aspect)), 2)
+        outer = derive_outer(rim, width, aspect)
+        return {"rim": rim, "width": width, "aspect": aspect, "outer": outer}
+
+    front = dims(sw.get("front"), dw["front"])
+    staggered = bool(sw.get("staggered", dw.get("staggered", False)))
+    rear = dims(sw.get("rear"), front) if staggered else copy.deepcopy(front)
+    gp = sw.get("groundPlace", dw.get("groundPlace", True))
+    # suspension ride heights (mm, + raises the body relative to that axle's wheels; 0 = stock).
+    # Legacy configs stored a single numeric ``rideHeight`` -> apply to both axles.
+    legacy_ride = sw.get("rideHeight") if sw.get("rideHeight") is not None else dw.get("rideHeight", 0.0)
+    out["wheels"] = {
+        "hub": hub, "tyre": tyre, "brake": brake, "front": front,
+        "staggered": staggered, "rear": rear,
+        "brakeScale": round(_f(sw.get("brakeScale"), dw.get("brakeScale", 1.0), 0.5, 1.6), 2),
+        "rideHeightFront": int(round(_f(sw.get("rideHeightFront"), _f(legacy_ride, dw.get("rideHeightFront", 0.0), -80.0, 80.0), -80.0, 80.0))),
+        "rideHeightRear": int(round(_f(sw.get("rideHeightRear"), _f(legacy_ride, dw.get("rideHeightRear", 0.0), -80.0, 80.0), -80.0, 80.0))),
+        # auto ground placement: rest the whole car naturally on its tyres (actual tyre sizes);
+        # off = place using the stock tyre sizes so scaled tyres dip below / float above ground
+        "groundPlace": bool(gp) if isinstance(gp, bool) else bool(dw.get("groundPlace", True)),
+        # lateral offsets (mm, + = outward): hub+tyre and brake+disk move independently
+        "hubOffsetFront": int(round(_f(sw.get("hubOffsetFront"), dw.get("hubOffsetFront", 0), -150.0, 150.0))),
+        "hubOffsetRear": int(round(_f(sw.get("hubOffsetRear"), dw.get("hubOffsetRear", 0), -150.0, 150.0))),
+        "brakeOffsetFront": int(round(_f(sw.get("brakeOffsetFront"), dw.get("brakeOffsetFront", 0), -150.0, 150.0))),
+        "brakeOffsetRear": int(round(_f(sw.get("brakeOffsetRear"), dw.get("brakeOffsetRear", 0), -150.0, 150.0))),
+    }
+
+    # license plates: model from Common/License + independent front / rear install toggles
+    dp = d.get("plates") or {}
+    sp = cfg.get("plates") if isinstance(cfg.get("plates"), dict) else {}
+    lids = [p["id"] for p in (m.get("plates") or [])]
+    model = sp.get("model", dp.get("model"))
+    if model not in lids:
+        model = dp.get("model") if dp.get("model") in lids else (lids[0] if lids else None)
+    out["plates"] = {
+        "model": model,
+        "front": bool(sp.get("front", dp.get("front", False))),
+        "rear": bool(sp.get("rear", dp.get("rear", False))),
+    }
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Presets
+# ---------------------------------------------------------------------------
+def _preset_dir(car_id):
+    d = CONFIG_DIR / car_id
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def list_presets(car_id):
+    d = _preset_dir(car_id)
+    items = []
+    for p in sorted(d.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            items.append({
+                "id": p.stem, "name": data.get("name") or p.stem,
+                "savedAt": data.get("savedAt", ""), "config": data.get("config", {}),
+                "summary": data.get("summary", ""),
+            })
+        except Exception:
+            continue
+    return items
+
+
+def save_preset(car_id, name, config, preset_id=None):
+    m = get_manifest(car_id)
+    if not m:
+        raise ValueError("未知车辆")
+    name = (name or "").strip()[:40] or "未命名配装"
+    cfg = sanitize_config(m, config)
+    d = _preset_dir(car_id)
+    summary = describe_config(m, cfg)
+    with PRESET_LOCK:
+        pid = preset_id
+        if not pid:
+            # Same name -> overwrite existing preset for that car
+            for p in d.glob("*.json"):
+                try:
+                    if json.loads(p.read_text(encoding="utf-8")).get("name") == name:
+                        pid = p.stem
+                        break
+                except Exception:
+                    pass
+        if not pid:
+            pid = "%s-%s" % (scanner.slugify(name)[:24], uuid.uuid4().hex[:6])
+        data = {
+            "schema": 1, "id": pid, "name": name, "carId": car_id, "carName": m["car"]["name"],
+            "savedAt": datetime.datetime.now().isoformat(timespec="seconds"),
+            "summary": summary, "config": cfg,
+        }
+        (d / (pid + ".json")).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return data
+
+
+def delete_preset(car_id, preset_id):
+    if not re.match(r"^[A-Za-z0-9_\-\u4e00-\u9fff]+$", preset_id or ""):
+        return False
+    p = _preset_dir(car_id) / (preset_id + ".json")
+    if p.exists():
+        p.unlink()
+        return True
+    return False
+
+
+def describe_config(m, cfg):
+    labels = []
+    slot_map = {s["id"]: s for s in m["slots"]}
+    rear = next((o for o in (slot_map.get("rear_kit") or {}).get("options", []) if o["id"] == cfg["parts"].get("rear_kit")), None)
+    has_spoiler_sock = bool(((rear or {}).get("sockets") or {}).get("Spoiler", {}).get("matrix"))
+    for slot in m["slots"]:
+        if slot["id"] == "common_spoiler":
+            continue  # universal spoiler is emitted via accessories (mounted on the rear kit socket)
+        oid = cfg["parts"].get(slot["id"])
+        if oid == "__none__":
+            labels.append("%s:无" % slot["label"])
+            continue
+        opt = next((o for o in slot["options"] if o["id"] == oid), None)
+        if opt and opt.get("embedded"):
+            continue  # stock wing baked into the rear kit mesh
+        if slot["id"] == "spoiler" and opt and opt.get("mount") and not has_spoiler_sock:
+            continue  # origin-authored wing needs the rear kit's Spoiler socket
+        if opt and not opt.get("stock"):
+            labels.append("%s %s" % (slot["label"], opt["code"]))
+    hub = next((o for o in m["wheels"]["hubs"] if o["id"] == cfg["wheels"]["hub"]), None)
+    tyre = next((o for o in m["wheels"]["tyres"] if o["id"] == cfg["wheels"]["tyre"]), None)
+    wh = cfg["wheels"]
+    if not m["wheels"]["available"]:
+        wheels = "轮组不可用（缺根骨架）"
+    else:
+        def fmt_t(d):
+            asp = round(float(d.get("aspect", 38.0)), 1)
+            asp_s = ("%d" % asp) if abs(asp - round(asp)) < 0.05 else ("%.1f" % asp)
+            return "前 %d/%s R%g（外径 %g″）" % (d["width"], asp_s, d["rim"], d["outer"]) if d is wh["front"] else "后 %d/%s R%g（外径 %g″）" % (d["width"], asp_s, d["rim"], d["outer"])
+        wheels = "%s / %s · %s" % ((hub or {}).get("label", "轮毂"), (tyre or {}).get("label", "轮胎"), fmt_t(wh["front"]))
+        if wh.get("staggered"):
+            wheels += " / " + fmt_t(wh["rear"])
+    extras = []
+    rf = int(round(float(wh.get("rideHeightFront") or 0)))
+    rr = int(round(float(wh.get("rideHeightRear") or 0)))
+    if rf or rr:
+        extras.append("避震 前 %+d / 后 %+d mm" % (rf, rr))
+    if wh.get("groundPlace") is False:
+        extras.append("不自动贴地")
+    hof, hor = int(wh.get("hubOffsetFront") or 0), int(wh.get("hubOffsetRear") or 0)
+    bof, bor = int(wh.get("brakeOffsetFront") or 0), int(wh.get("brakeOffsetRear") or 0)
+    if hof or hor or bof or bor:
+        extras.append("横向偏移 轮毂 前%+d/后%+d · 刹车 前%+d/后%+d mm" % (hof, hor, bof, bor))
+    accessories = scanner.build_accessories(m, cfg)
+    return "；".join(labels + [a["label"] for a in accessories] + extras + [wheels])
+
+
+# ---------------------------------------------------------------------------
+# Export plan
+# ---------------------------------------------------------------------------
+def build_plan(m, cfg, options, job_id, label):
+    cfg = sanitize_config(m, cfg)
+    ws = WORKSPACE
+    parts = []
+    slot_map = {s["id"]: s for s in m["slots"]}
+
+    def _sel(sid):
+        slot = slot_map.get(sid)
+        if not slot:
+            return None
+        oid = cfg["parts"].get(sid)
+        return next((o for o in slot["options"] if o["id"] == oid), None)
+
+    rear_sock = (_sel("rear_kit") or {}).get("sockets") or {}
+    spoiler_opt = _sel("spoiler")
+    for sid, oid in cfg["parts"].items():
+        if oid == "__none__" or sid == "common_spoiler":
+            continue  # universal spoiler is emitted via plan["accessories"] with its mount matrix
+        slot = slot_map.get(sid)
+        if not slot:
+            continue
+        opt = next((o for o in slot["options"] if o["id"] == oid), None)
+        if not opt or opt.get("embedded"):
+            continue
+        pe = {"slot": sid, "slotLabel": slot["label"], "id": opt["id"], "label": opt["label"],
+              "kind": opt["kind"], "code": opt["code"], "stock": bool(opt.get("stock"))}
+        if sid == "spoiler" and opt.get("mount"):
+            # Series / Tuning spoilers are authored around the origin and ride on the *current*
+            # rear kit's Spoiler socket (position + rotation + scale), like universal wings.
+            sock = rear_sock.get("Spoiler") or {}
+            sm = sock.get("matrix")
+            if not sm:
+                continue  # current rear kit exposes no wing mount -> wing is not installed
+            pe["mount"] = {"type": "bone", "bone": sock.get("bone") or opt["mount"].get("bone"),
+                           "matrix": list(sm)}
+        elif opt.get("mount"):
+            pe["mount"] = {"type": opt["mount"].get("type", "bone"), "bone": opt["mount"].get("bone"),
+                           "matrix": list(opt["mount"]["matrix"])}
+        if sid == "rear_kit" and opt.get("wingPrune") and not (spoiler_opt and spoiler_opt.get("embedded")):
+            pe["pruneWing"] = dict(opt["wingPrune"])
+        parts.append(pe)
+    accessories = scanner.build_accessories(m, cfg)
+
+    w = m["wheels"]
+    cw = cfg["wheels"]
+    hub = next((o for o in w["hubs"] if o["id"] == cw["hub"]), None)
+    tyre = next((o for o in w["tyres"] if o["id"] == cw["tyre"]), None)
+    brake = next((o for o in w["brakes"] if o["id"] == cw["brake"]), None)
+    disk = w["disk"]
+    wheel_plan = None
+    car_pose = {"quat": [0.0, 0.0, 0.0, 1.0], "translation": [0.0, 0.0, 0.0]}
+    if w["available"] and hub and tyre:
+        corners = {}
+        centers = w["centers"]
+        ground_place = bool(cw.get("groundPlace", True))
+        ride_f = float(cw.get("rideHeightFront", 0.0)) / 1000.0   # + raises the body relative to the wheels
+        ride_r = float(cw.get("rideHeightRear", 0.0)) / 1000.0
+        kit_track = kit_track_offsets(m, cfg["parts"])
+        hub_off = {"front": float(cw.get("hubOffsetFront", 0)) / 1000.0,
+                   "rear": float(cw.get("hubOffsetRear", 0)) / 1000.0}
+        brake_off = {"front": float(cw.get("brakeOffsetFront", 0)) / 1000.0,
+                     "rear": float(cw.get("brakeOffsetRear", 0)) / 1000.0}
+        dw_def = (m.get("defaultConfig") or {}).get("wheels") or {}
+        def stock_radius(axle):
+            d = (dw_def.get("rear") if (axle == "rear" and dw_def.get("staggered")) else dw_def.get("front")) or {}
+            return max(0.08, float(d.get("outer") or 29.0)) * 0.0254 * 0.5
+        # Per-axle tyre contact line: both sides of an axle share one height (the lower of the
+        # two rest hub heights so no tyre ever sinks) -> front/rear differences pitch the car,
+        # while left/right skeleton rest jitter never introduces an artificial roll.
+        axle_info = {"front": {"min_bottom": 1e9, "sum_x": 0.0, "n": 0, "zs": []},
+                     "rear": {"min_bottom": 1e9, "sum_x": 0.0, "n": 0, "zs": []}}
+        for corner in ("FL", "FR", "RL", "RR"):
+            axle = "front" if corner in ("FL", "FR") else "rear"
+            dims = cw[axle]
+            c = list(centers[corner])
+            h_met = (hub.get("metrics") or {}).get(axle) or (hub.get("metrics") or {}).get("front") or {}
+            t_met = (tyre.get("metrics") or {}).get(axle) or (tyre.get("metrics") or {}).get("front") or {}
+            h_outer = max(0.08, float(h_met.get("outerRadius") or (float(h_met.get("diameter") or 0.483) * 0.5)))
+            t_outer = max(0.08, float(t_met.get("outerRadius") or (float(t_met.get("diameter") or 0.744) * 0.5)))
+            t_inner = float(t_met.get("innerRadius") or 0.2415)
+            if t_inner >= t_outer - 0.01:
+                t_inner = t_outer * 0.65
+            tw = max(0.08, float(t_met.get("width") or 0.338))
+            rim_r = dims["rim"] * 0.0254 * 0.5          # target bead-seat radius (m)
+            outer_r = dims["outer"] * 0.0254 * 0.5      # target tread radius (m)
+            width_m = dims["width"] / 1000.0
+            hub_radial = rim_r / h_outer
+            w_scale = width_m / tw
+            brake_scale = hub_radial * cw.get("brakeScale", 1.0)
+            ride_m = ride_f if axle == "front" else ride_r
+            # Stock hub bone position + suspension (vertical) + body-kit track + user hub offset.
+            # Lateral + = outward; hub+tyre and brake+disk get independent lateral offsets.
+            side_sign = 1.0 if c[2] >= 0 else -1.0
+            koff = kit_track.get(axle, 0.0)
+            hub_z = c[2] + side_sign * (koff + hub_off[axle])
+            brake_z = c[2] + side_sign * (koff + brake_off[axle])
+            new_center = [c[0], c[1] - ride_m, hub_z]
+            brake_center = [c[0], c[1] - ride_m, brake_z]
+            # Tyre-bottom contact point used for the natural resting pose: with auto ground on
+            # the actual tyre size decides; off keeps the stock tyre size (scaled tyres then
+            # simply dip below / float above the ground).
+            r_pose = outer_r if ground_place else stock_radius(axle)
+            ai = axle_info[axle]
+            bottom = c[1] - ride_m - r_pose
+            if bottom < ai["min_bottom"]:
+                ai["min_bottom"] = bottom
+            ai["sum_x"] += c[0]
+            ai["n"] += 1
+            ai["zs"].append(hub_z)
+            disk_d = float((disk or {}).get("metrics", {}).get("diameter") or 0.34)
+            corners[corner] = {
+                "center": new_center,
+                "brakeCenter": brake_center,
+                "trackOffset": round(koff, 4),
+                "hubOffset": round(hub_off[axle], 4),
+                "brakeOffset": round(brake_off[axle], 4),
+                "hub": {"path": hub["paths"].get(corner), "scale": [hub_radial, hub_radial, w_scale], "name": hub["label"]},
+                # tyres are remapped vertex-by-vertex: bead -> target rim radius, tread -> target outer radius
+                "tyre": {"path": tyre["paths"].get(corner), "scale": [1.0, 1.0, 1.0], "name": tyre["label"],
+                         "remap": {"innerNatural": t_inner, "outerNatural": t_outer,
+                                   "innerTarget": rim_r, "outerTarget": outer_r, "widthScale": w_scale}},
+                "disk": {"path": (disk["L"] if corner.endswith("L") else disk["R"]) if disk else None,
+                         "scale": [brake_scale, brake_scale, 1.0], "radial": brake_scale},
+                "brake": {"path": brake["paths"].get(corner) if brake else None,
+                          "scale": [brake_scale, brake_scale, brake_scale]},
+                "tyreOuterRadius": outer_r, "rimRadius": rim_r, "hubOuterRadius": h_outer,
+                "tyreInnerRadius": t_inner, "tyreOuterNatural": t_outer, "widthScale": w_scale,
+            }
+        contacts = []
+        for axle in ("front", "rear"):
+            ai = axle_info[axle]
+            if not ai["n"]:
+                continue
+            xa = ai["sum_x"] / ai["n"]
+            for z in ai["zs"]:
+                contacts.append((xa, ai["min_bottom"], z))
+        # Natural resting pose of the rigid car on its tyre contact lines: bigger rear tyres or a
+        # lower front ride height lift that axle and pitch the body like a real car (same in preview).
+        car_pose = solve_ground_pose(contacts)
+        wheel_plan = {"corners": corners, "front": cw["front"], "rear": cw["rear"], "staggered": cw["staggered"],
+                      "groundPlace": ground_place, "pose": car_pose,
+                      "rideHeightFront": int(cw.get("rideHeightFront") or 0),
+                      "rideHeightRear": int(cw.get("rideHeightRear") or 0),
+                      "kitTrack": {k: round(v, 4) for k, v in kit_track.items()},
+                      "hubOffsetFront": int(cw.get("hubOffsetFront") or 0),
+                      "hubOffsetRear": int(cw.get("hubOffsetRear") or 0),
+                      "brakeOffsetFront": int(cw.get("brakeOffsetFront") or 0),
+                      "brakeOffsetRear": int(cw.get("brakeOffsetRear") or 0)}
+
+    # Materials referenced by selected parts + wheels
+    used_mats = []
+    used_set = set()
+
+    def add_mat(name):
+        if name not in used_set and name in m["materials"]:
+            used_set.add(name); used_mats.append(name)
+
+    for p in parts:
+        opt = None
+        for s in m["slots"]:
+            if s["id"] == p["slot"]:
+                opt = next((o for o in s["options"] if o["id"] == p["id"]), None)
+                break
+        for mn in (opt or {}).get("materials", []):
+            add_mat(mn)
+    for acc in accessories:
+        for mn in acc.get("materials", []):
+            add_mat(mn)
+    wheel_paths = set()
+    if wheel_plan:
+        for c in wheel_plan["corners"].values():
+            for k in ("hub", "tyre", "disk", "brake"):
+                if c[k].get("path"):
+                    wheel_paths.add(c[k]["path"])
+        # find material names via small glTF scan
+        path_to_mats = {}
+        for s in m["slots"]:
+            for o in s["options"]:
+                path_to_mats[o["id"]] = o["materials"]
+        for pth in wheel_paths:
+            mats = path_to_mats.get(pth)
+            if not mats:
+                j = scanner.load_gltf(ws / pth)
+                mats = scanner._gltf_materials(j)
+            for mn in mats:
+                add_mat(mn)
+
+    materials = {}
+    for mn in used_mats:
+        spec = copy.deepcopy(m["materials"][mn])
+        kind = spec.get("kind")
+        src_files = spec.get("files", {})
+        tex_files = {}
+        for slot_name in ("diffuse", "normal", "arm", "emissive", "mask"):
+            rel = src_files.get(slot_name)
+            if not rel:
+                continue
+            if slot_name == "emissive" and kind == "light" and src_files.get("mask"):
+                p, _mime = convert_derived(str(ws), str(TEX_CACHE), rel, "lightmask", src_files["mask"], maxsize=2048)
+                tex_files["emissive"] = p
+                continue
+            if slot_name == "mask" and kind == "glass":
+                gf = derive_glass(str(ws), str(TEX_CACHE), rel, spec.get("glassParams") or {}, maxsize=2048)
+                tex_files["glassTint"] = gf["tint"]
+                tex_files["glassAlpha"] = gf["alpha"]
+                continue
+            want_alpha = bool(kind == "alpha" and slot_name == "diffuse")
+            p, _mime = convert_texture(str(ws), str(TEX_CACHE), rel, maxsize=2048, want_alpha=want_alpha, quality=92)
+            tex_files[slot_name] = p
+        if kind == "carbon":
+            if spec.get("carbonTextures"):
+                for key_c, rel_c in CARBON_SRC.items():
+                    pc, _mime = convert_texture(str(ws), str(TEX_CACHE), rel_c, maxsize=2048, want_alpha=False, quality=94)
+                    tex_files[key_c] = pc
+            else:
+                tex_files["carbon"] = ensure_carbon_texture(str(TEX_CACHE))
+        spec["blenderFiles"] = tex_files
+        materials[mn] = spec
+
+    # Animations
+    anim_scope = (options or {}).get("animations", "all")
+    if anim_scope == "none":
+        anims = []
+    else:
+        want_ids = set() if anim_scope == "all" else set(anim_scope or [])
+        include_common = bool((options or {}).get("includeCommonAnims", False))
+        anims = []
+        for a in m["animations"]:
+            if not a.get("compatible"):
+                continue
+            if a["group"] == "common":
+                if not include_common:
+                    continue
+                if want_ids and a["id"] not in want_ids:
+                    continue
+            elif want_ids and anim_scope != "all" and a["id"] not in want_ids:
+                continue
+            anims.append({"id": a["id"], "file": a["file"], "label": a["label"], "group": a["group"],
+                          "frames": a["frames"], "fps": a["fps"], "activeBones": a["activeBones"],
+                          "flipRotation": bool(a.get("flipRotation", False)),
+                          "absoluteBones": list(a.get("absoluteBones", [])),
+                          "rotPerm": list(a.get("rotPerm") or [0, 2, 1]),
+                          "rotSigns": list(a.get("rotSigns") or ([1, 1, 1] if a.get("flipRotation") else [-1, -1, -1]))})
+
+    lods = int((options or {}).get("lods", 4))
+    lods = max(1, min(5, lods))
+
+    slug = scanner.slugify(label or "tuned")[:32] or "tuned"
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    out_dir = EXPORT_DIR / m["car"]["id"]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    blend_path = out_dir / ("%s-%s.blend" % (slug, stamp))
+    geom_dir = out_dir / ("%s-%s_geo" % (slug, stamp))
+    return {
+        "schema": 1, "jobId": job_id, "createdAt": datetime.datetime.now().isoformat(timespec="seconds"),
+        "workspace": str(ws), "car": m["car"], "config": cfg, "parts": parts, "accessories": accessories,
+        "wheels": wheel_plan, "rootGltf": m["skeleton"]["rootGltf"],
+        # rigid whole-car resting pose (glTF frame: quat + translation) standing on the tyres
+        "carPose": car_pose, "carLift": round(float(car_pose["translation"][1]), 5),
+        "hasWheelData": bool(w["available"]), "wheelsMissingReason": None if w["available"] else "该车未导出根骨架/轮位，无法摆放轮组",
+        "skeletonBones": m["skeleton"]["bones"],
+        "materials": materials, "animations": anims,
+        "options": {"lods": lods, "openBlender": bool((options or {}).get("openBlender", True)),
+                    "label": label or "", "includeLodMeta": True},
+        "output": {"blend": str(blend_path), "geomDir": str(geom_dir), "dir": str(out_dir)},
+        "summary": describe_config(m, cfg),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Blender launcher
+# ---------------------------------------------------------------------------
+def find_blender(preferred=None):
+    candidates = []
+    preferred = preferred or PREFERRED_BLENDER
+    if preferred:
+        candidates.append(preferred)
+    env = os.environ.get("NFS_BLENDER")
+    if env:
+        candidates.append(env)
+    for ver in ("5.0", "4.5", "4.4", "4.3", "4.2", "4.1"):
+        candidates.append(r"C:\Program Files\Blender Foundation\Blender %s\blender.exe" % ver)
+        pf = os.environ.get("ProgramFiles", r"C://Program Files")
+        candidates.append(os.path.join(pf, "Blender Foundation", "Blender %s" % ver, "blender.exe"))
+    for c in candidates:
+        if c and os.path.isfile(c):
+            return c
+    w = shutil.which("blender")
+    return w
+
+
+def _run_export_job(job_id, plan, plan_path, blender_exe, open_blender):
+    job = JOBS[job_id]
+    script = str(PROGRAM_DIR / "blender" / "import_car.py")
+    cmd = [blender_exe, "-b", "--factory-startup", "--python", script, "--",
+           "--plan", str(plan_path)] + (["--open"] if open_blender else [])
+    job.update(status="running", stage="正在启动 Blender 并组装车辆…", progress=8)
+    try:
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = "utf-8"
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                encoding="utf-8", errors="replace", env=env, cwd=str(PROGRAM_DIR))
+        log_lines = []
+        # Blender's Python stdout isn't always flushed line-buffered; read char blocks safely
+        for line in iter(proc.stdout.readline, ""):
+            line = line.rstrip("\r\n")
+            if not line:
+                continue
+            log_lines.append(line)
+            if len(log_lines) > 300:
+                log_lines = log_lines[-300:]
+            m = re.search(r"\[garage:(\d+)\]\s*(.*)", line)
+            if m:
+                job["progress"] = max(job.get("progress", 0), min(97, int(m.group(1))))
+                job["stage"] = m.group(2).strip()
+            job["logTail"] = "\n".join(log_lines[-40:])
+        proc.stdout.close()
+        rc = proc.wait()
+        job["logTail"] = "\n".join(log_lines[-80:])
+        blend = plan["output"]["blend"]
+        if rc != 0 or not os.path.exists(blend):
+            job.update(status="error", stage="Blender 导出失败", error="Blender 进程退出码 %s" % rc,
+                       progress=100)
+            return
+        opened = False
+        if open_blender:
+            try:
+                flags = 0
+                if os.name == "nt":
+                    flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+                subprocess.Popen([blender_exe, blend], cwd=str(WORKSPACE), creationflags=flags if os.name == "nt" else 0,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                opened = True
+            except Exception:
+                opened = False
+        stats = {}
+        for line in reversed(log_lines):
+            if line.startswith("[garage-result] "):
+                try:
+                    stats = json.loads(line[len("[garage-result] "):])
+                except Exception:
+                    pass
+                break
+        job.update(status="done", stage="已生成 Blender 工程" + ("，并已启动 Blender" if opened else ""),
+                   progress=100, blend=blend, opened=opened, stats=stats)
+    except Exception as e:
+        job.update(status="error", stage="导出异常", error=str(e), progress=100,
+                   logTail=(job.get("logTail", "") + "\n" + traceback.format_exc())[-4000:])
+
+
+# ---------------------------------------------------------------------------
+# HTTP handler
+# ---------------------------------------------------------------------------
+class Handler(BaseHTTPRequestHandler):
+    server_version = "NFSGarage/1.0"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        # Keep console readable: only API errors are printed by handlers.
+        pass
+
+    # ---- helpers
+    def _send(self, code, body=b"", ctype="application/json; charset=utf-8", headers=None):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store" if ctype.startswith("application/json") else "no-cache")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj, ensure_ascii=False))
+
+    def _read_json(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n else b"{}"
+        return json.loads(raw.decode("utf-8"))
+
+    def _safe_ws_path(self, rel):
+        rel = urllib.parse.unquote(rel).replace("\\", "/")
+        p = (WORKSPACE / rel).resolve()
+        ws = WORKSPACE.resolve()
+        try:
+            p.relative_to(ws)
+        except ValueError:
+            return None
+        return p
+
+    # ---- GET
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        try:
+            if path == "/" or path == "/index.html":
+                return self._serve_file(APP_DIR / "index.html")
+            if path.startswith("/static/"):
+                rel = path[len("/static/"):]
+                p = (APP_DIR / rel).resolve()
+                try:
+                    p.relative_to(APP_DIR.resolve())
+                except ValueError:
+                    return self._send(404, "not found", "text/plain")
+                return self._serve_file(p)
+            if path.startswith("/files/"):
+                rel = path[len("/files/"):]
+                p = self._safe_ws_path(rel)
+                if not p or not p.is_file():
+                    return self._send(404, "file not found", "text/plain; charset=utf-8")
+                return self._serve_file(p, allow_range=True)
+            if path == "/api/health":
+                return self._json({"ok": True, "cars": len(STATE["cars"]), "workspace": str(WORKSPACE),
+                                   "blender": find_blender()})
+            if path == "/api/cars":
+                if qs.get("refresh"):
+                    reindex()
+                with STATE_LOCK:
+                    return self._json({"cars": STATE["cars"], "indexedAt": STATE["indexedAt"]})
+            if path.startswith("/api/manifest/"):
+                car_id = urllib.parse.unquote(path[len("/api/manifest/"):])
+                if qs.get("refresh"):
+                    reindex()
+                m = get_manifest(car_id)
+                if not m:
+                    return self._json({"error": "未知车辆"}, 404)
+                return self._json(m)
+            if path == "/api/anim-overrides":
+                return self._json({"overrides": load_anim_overrides()})
+            if path == "/api/presets":
+                car_id = qs.get("car", [""])[0]
+                if not get_manifest(car_id):
+                    return self._json({"error": "未知车辆"}, 404)
+                return self._json({"presets": list_presets(car_id)})
+            if path == "/api/export/status":
+                jid = qs.get("job", [""])[0]
+                with JOBS_LOCK:
+                    job = JOBS.get(jid)
+                if not job:
+                    return self._json({"error": "任务不存在"}, 404)
+                return self._json(job)
+            if path == "/api/tex":
+                rel = qs.get("p", [""])[0]
+                if not rel:
+                    return self._send(400, "missing p", "text/plain")
+                p = self._safe_ws_path(rel)
+                if not p or not p.is_file():
+                    return self._send(404, "not found", "text/plain")
+                try:
+                    maxsize = int(qs.get("size", ["1024"])[0])
+                except ValueError:
+                    maxsize = 1024
+                maxsize = max(128, min(2048, maxsize))
+                want_alpha = qs.get("a", ["0"])[0] in ("1", "true")
+                mode = qs.get("mode", [""])[0]
+                if mode in ("glassTint", "glassAlpha"):
+                    gp_raw = qs.get("gp", [""])[0]
+                    try:
+                        pad = "=" * (-len(gp_raw) % 4)
+                        gparams = json.loads(base64.urlsafe_b64decode((gp_raw + pad).encode("ascii")).decode("utf-8"))
+                    except Exception:
+                        gparams = {}
+                    gf = derive_glass(str(WORKSPACE), str(TEX_CACHE), rel, gparams, maxsize=maxsize)
+                    return self._serve_file(Path(gf["tint" if mode == "glassTint" else "alpha"]), ctype="image/png", cache=True)
+                if mode in ("r2g", "lightmask"):
+                    mask_rel = qs.get("m", [""])[0]
+                    mp = self._safe_ws_path(mask_rel) if mask_rel else None
+                    if mode == "lightmask" and (not mp or not mp.is_file()):
+                        mode = ""
+                    else:
+                        out, mime = convert_derived(str(WORKSPACE), str(TEX_CACHE), rel, mode,
+                                                    mask_rel if mask_rel else None, maxsize=maxsize)
+                        return self._serve_file(Path(out), ctype=mime, cache=True)
+                out, mime = convert_texture(str(WORKSPACE), str(TEX_CACHE), rel, maxsize=maxsize,
+                                            want_alpha=want_alpha, quality=88)
+                return self._serve_file(Path(out), ctype=mime, cache=True)
+            if path == "/api/file":
+                # open containing folder or file in Explorer (POST is safer, but allow GET for simplicity)
+                target = qs.get("open", [""])[0]
+                return self._json({"error": "use POST"}, 405)
+            return self._send(404, "not found", "text/plain; charset=utf-8")
+        except BrokenPipeError:
+            return
+        except Exception as e:
+            traceback.print_exc()
+            if path.startswith("/api/"):
+                return self._json({"error": str(e)}, 500)
+            return self._send(500, "internal error", "text/plain; charset=utf-8")
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    # ---- POST
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        try:
+            body = self._read_json()
+            if path == "/api/anim-overrides":
+                car_id = body.get("carId", "")
+                anim_id = body.get("animId", "")
+                m = get_manifest(car_id)
+                if not m:
+                    return self._json({"error": "未知车辆"}, 404)
+                if not any(a.get("id") == anim_id for a in m.get("animations", [])):
+                    return self._json({"error": "未知动画"}, 404)
+                data = load_anim_overrides()
+                per = data.setdefault(car_id, {}) if isinstance(data.get(car_id), dict) else data.setdefault(car_id, {})
+                if body.get("reset") or body.get("perm") is None:
+                    per.pop(anim_id, None)
+                    if not per:
+                        data.pop(car_id, None)
+                    save_anim_overrides(data)
+                    apply_anim_overrides(car_id, m)
+                    return self._json({"ok": True, "override": None})
+                valid = _valid_rot_override(body.get("perm"), body.get("signs"))
+                if not valid:
+                    return self._json({"error": "轴映射参数无效"}, 400)
+                per[anim_id] = valid
+                save_anim_overrides(data)
+                apply_anim_overrides(car_id, m)
+                return self._json({"ok": True, "override": valid})
+            if path == "/api/presets":
+                car_id = body.get("carId", "")
+                data = save_preset(car_id, body.get("name"), body.get("config"), body.get("id"))
+                return self._json({"ok": True, "preset": data})
+            if path == "/api/export":
+                car_id = body.get("carId", "")
+                m = get_manifest(car_id)
+                if not m:
+                    return self._json({"error": "未知车辆"}, 404)
+                cfg = sanitize_config(m, body.get("config") if isinstance(body.get("config"), dict) else m["defaultConfig"])
+                options = body.get("options") if isinstance(body.get("options"), dict) else {}
+                label = (body.get("label") or body.get("name") or "tuned").strip()
+                jid = uuid.uuid4().hex[:12]
+                plan = build_plan(m, cfg, options, jid, label)
+                os.makedirs(plan["output"]["geomDir"], exist_ok=True)
+                plan_path = Path(plan["output"]["dir"]) / ("plan-%s.json" % jid)
+                plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=1), encoding="utf-8")
+                blender = find_blender(body.get("blenderPath"))
+                if not blender:
+                    return self._json({"error": "未找到 Blender，可设置环境变量 NFS_BLENDER 或在请求中传入 blenderPath"}, 400)
+                job = {"id": jid, "status": "queued", "progress": 0, "stage": "准备导出…", "carId": car_id,
+                       "createdAt": datetime.datetime.now().isoformat(timespec="seconds"),
+                       "plan": str(plan_path), "blend": plan["output"]["blend"], "opened": False,
+                       "error": None, "logTail": "", "stats": {}, "summary": plan["summary"],
+                       "openRequested": bool(options.get("openBlender", True))}
+                with JOBS_LOCK:
+                    JOBS[jid] = job
+                t = threading.Thread(target=_run_export_job, args=(jid, plan, plan_path, blender, job["openRequested"]), daemon=True)
+                t.start()
+                return self._json({"ok": True, "job": job})
+            if path == "/api/export/plan":
+                # Dry run: returns the plan without touching Blender (useful for debugging / CLI).
+                car_id = body.get("carId", "")
+                m = get_manifest(car_id)
+                if not m:
+                    return self._json({"error": "未知车辆"}, 404)
+                cfg = sanitize_config(m, body.get("config") or m["defaultConfig"])
+                plan = build_plan(m, cfg, body.get("options") or {}, "dryrun", body.get("label") or "tuned")
+                plan = {k: v for k, v in plan.items() if k != "materials"}
+                return self._json(plan)
+            if path == "/api/reveal":
+                target = body.get("path", "")
+                p = Path(target)
+                if not p.exists():
+                    return self._json({"error": "文件不存在"}, 404)
+                try:
+                    if os.name == "nt":
+                        subprocess.Popen(["explorer", "/select,", str(p)])
+                    elif sys.platform == "darwin":
+                        subprocess.Popen(["open", "-R", str(p)])
+                    else:
+                        subprocess.Popen(["xdg-open", str(p.parent)])
+                    return self._json({"ok": True})
+                except Exception as e:
+                    return self._json({"error": str(e)}, 500)
+            if path == "/api/open_blend":
+                blend = body.get("blend", "")
+                p = Path(blend)
+                if not p.is_file():
+                    return self._json({"error": "工程文件不存在"}, 404)
+                exe = find_blender(body.get("blenderPath"))
+                if not exe:
+                    return self._json({"error": "未找到 Blender"}, 400)
+                flags = (subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS) if os.name == "nt" else 0
+                subprocess.Popen([exe, str(p)], cwd=str(WORKSPACE), creationflags=flags,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return self._json({"ok": True})
+            return self._json({"error": "not found"}, 404)
+        except BrokenPipeError:
+            return
+        except Exception as e:
+            traceback.print_exc()
+            return self._json({"error": str(e)}, 500)
+
+    def do_DELETE(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        try:
+            m = re.match(r"^/api/presets/([^/]+)/([^/]+)$", path)
+            if m:
+                car_id, pid = urllib.parse.unquote(m.group(1)), urllib.parse.unquote(m.group(2))
+                ok = delete_preset(car_id, pid)
+                return self._json({"ok": ok})
+            return self._json({"error": "not found"}, 404)
+        except Exception as e:
+            return self._json({"error": str(e)}, 500)
+
+    # ---- static files
+    def _serve_file(self, p, ctype=None, cache=False, allow_range=False):
+        p = Path(p)
+        if not p.is_file():
+            return self._send(404, "not found", "text/plain")
+        data = p.read_bytes()
+        if ctype is None:
+            ctype = mimetypes.guess_type(str(p))[0] or "application/octet-stream"
+            if p.suffix.lower() == ".js":
+                ctype = "application/javascript; charset=utf-8"
+            elif p.suffix.lower() == ".css":
+                ctype = "text/css; charset=utf-8"
+            elif p.suffix.lower() in (".gltf",):
+                ctype = "model/gltf+json"
+            elif p.suffix.lower() in (".html",):
+                ctype = "text/html; charset=utf-8"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "public, max-age=86400" if cache else "no-cache")
+        if p.suffix.lower() == ".gltf":
+            self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        if self.command != "HEAD":
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main():
+    global WORKSPACE, PREFERRED_BLENDER
+    ap = argparse.ArgumentParser(description="NFS Garage - 车辆资源预览与改装工具（便携，无固定绝对路径）")
+    ap.add_argument("--port", type=int, default=47800, help="监听端口（默认 47800）")
+    ap.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
+    ap.add_argument("--workspace", default=None,
+                    help="车辆资源目录（默认：NFS_Garage 的上级目录；也可用环境变量 NFS_WORKSPACE 或 NFS_Garage/workspace.txt 指定）")
+    ap.add_argument("--blender", default=None, help="Blender 可执行文件路径（默认自动探测，也可用环境变量 NFS_BLENDER）")
+    args = ap.parse_args()
+    WORKSPACE = resolve_workspace(args.workspace)
+    scanner.WORKSPACE = WORKSPACE
+    PREFERRED_BLENDER = args.blender
+    con = CONFIG_DIR
+    print("=" * 62)
+    print("  NFS GARAGE · 极品飞车集结 车辆预览与改装工坊")
+    print("=" * 62)
+    print("资源目录:", WORKSPACE)
+    print("程序目录:", PROGRAM_DIR)
+    print("存档/导出/缓存:", con, "|", EXPORT_DIR, "|", CACHE_DIR)
+    if not WORKSPACE.is_dir():
+        print("⚠ 资源目录不存在，请检查 --workspace / NFS_WORKSPACE / workspace.txt")
+    reindex()
+    for c in STATE["cars"]:
+        st = c.get("stats") or {}
+        print("  - %-38s %2d 项改装 · 套件 %d · 动画 %d" % (c["name"][:36], st.get("tuningOptions", 0), st.get("kits", 0), st.get("carAnimations", 0)))
+    blender = find_blender()
+    print("Blender:", blender or "未找到（仍可预览，导出前请安装或设置 NFS_BLENDER）")
+    port = args.port
+    httpd = None
+    for attempt in range(12):
+        try:
+            httpd = Server(("127.0.0.1", port), Handler)
+            break
+        except OSError:
+            port += 1
+    url = "http://127.0.0.1:%d/" % port
+    print("打开浏览器访问:", url)
+    print("按 Ctrl+C 结束服务\n")
+    if not args.no_browser:
+        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止。")
+
+
+if __name__ == "__main__":
+    main()
