@@ -799,16 +799,6 @@ def _srgb_byte(x):
 _GLASS_HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 
-def _hex_linear(h):
-    """sRGB hex colour -> linear RGB triplet (same space as MAT_Glass color parameters)."""
-    h = str(h).strip().lstrip("#")
-    out = []
-    for i in (0, 2, 4):
-        c = int(h[i:i + 2], 16) / 255.0
-        out.append(c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4)
-    return out
-
-
 def normalize_glass_colors(colors):
     """Validate per-region glass colour overrides -> {front, rear, window} of lowercase hex / None."""
     src = colors if isinstance(colors, dict) else {}
@@ -819,6 +809,68 @@ def normalize_glass_colors(colors):
     return out
 
 
+def _glass_base_files(workspace, cache_dir, mask_rel, params, maxsize):
+    """Bake (once) the mask-driven tint + alpha maps using MAT_Glass params.
+
+    Channel semantics (UV1, second UV set):
+      R = whole-car glass / window frame, G = front lamp glass, B = rear lamp glass,
+      no mask = clear front glass (FrontColor2).
+    """
+    src = os.path.join(workspace, mask_rel)
+    try:
+        mt = int(os.path.getmtime(src))
+    except OSError:
+        mt = 0
+    raw = json.dumps(params or {}, sort_keys=True, separators=(",", ":"))
+    key = hashlib.sha1(("glass4|%s|%d|%s|%d" % (mask_rel, mt, raw, maxsize)).encode("utf-8")).hexdigest()[:20]
+    os.makedirs(cache_dir, exist_ok=True)
+    tp = os.path.join(cache_dir, key + "_tint.png")
+    ap = os.path.join(cache_dir, key + "_alpha.png")
+    if os.path.exists(tp) and os.path.exists(ap):
+        return tp, ap
+    try:
+        im = Image.open(src).convert("RGB")
+        if max(im.size) > maxsize:
+            sc = maxsize / float(max(im.size))
+            im = im.resize((max(1, int(im.width * sc)), max(1, int(im.height * sc))), Image.LANCZOS)
+        w, h = im.size
+        px = im.load()
+        tint = Image.new("RGB", (w, h), (0, 0, 0))
+        alpha = Image.new("RGB", (w, h), (0, 0, 0))
+        tpx, apx = tint.load(), alpha.load()
+        p = params or {}
+        fc = [clamp(float(x)) for x in p.get("frameColor", [0.0556, 0.0556, 0.061])[:3]]
+        lc = [clamp(float(x)) for x in p.get("lineColor", [0.238, 0.082, 0.004])[:3]]
+        bc = [clamp(float(x)) for x in p.get("backColor", [0.030, 0.012, 0.012])[:3]]
+        cc = [clamp(float(x)) for x in p.get("clearColor", [0.109, 0.141, 0.162])[:3]]
+        fo = clamp(float(p.get("frameOpacity", 1.0)))
+        lo = clamp(float(p.get("lineOpacity", 0.5)))
+        bo = clamp(float(p.get("backOpacity", 0.7)))
+        co = clamp(float(p.get("clearOpacity", 0.30)))
+        for y in range(h):
+            for x in range(w):
+                r, g, b = px[x, y]
+                wr, wg, wb = r / 255.0, g / 255.0, b / 255.0
+                ssum = wr + wg + wb
+                if ssum > 1.0:
+                    wr, wg, wb, wc = wr / ssum, wg / ssum, wb / ssum, 0.0
+                else:
+                    wc = 1.0 - ssum
+                cr = wr * fc[0] + wg * lc[0] + wb * bc[0] + wc * cc[0]
+                cg = wr * fc[1] + wg * lc[1] + wb * bc[1] + wc * cc[1]
+                cb = wr * fc[2] + wg * lc[2] + wb * bc[2] + wc * cc[2]
+                al = wr * fo + wg * lo + wb * bo + wc * co
+                tpx[x, y] = (_srgb_byte(cr), _srgb_byte(cg), _srgb_byte(cb))
+                gv = int(round(clamp(al) * 255))
+                apx[x, y] = (gv, gv, gv)
+        tmp = tp + ".tmp.png"; tint.save(tmp, "PNG", optimize=True); os.replace(tmp, tp)
+        tmp = ap + ".tmp.png"; alpha.save(tmp, "PNG", optimize=True); os.replace(tmp, ap)
+    except Exception:
+        Image.new("RGB", (64, 64), (16, 18, 22)).save(tp, "PNG")
+        Image.new("RGB", (64, 64), (64, 64, 64)).save(ap, "PNG")
+    return tp, ap
+
+
 def derive_glass(workspace, cache_dir, mask_rel, params, maxsize=1024, colors=None):
     """Bake glass tint (sRGB PNG) and opacity (grey PNG) from TEX_Glass_Mask channels + material params.
 
@@ -826,88 +878,47 @@ def derive_glass(workspace, cache_dir, mask_rel, params, maxsize=1024, colors=No
       R = whole-car glass / window frame, G = front lamp glass, B = rear lamp glass,
       no mask = clear front glass (FrontColor2).
     ``colors`` optionally overrides the baked tint *per mask region*:
-      front  -> only texels with G weight
-      rear   -> only texels with B weight
+      front  -> only texels with G weight (front lamp glass)
+      rear   -> only texels with B weight (rear lamp glass)
       window -> all remaining glass texels (R channel + unmasked clear glass)
-    Opacity is never changed by colour overrides (alpha stays the original bake).
-    Overlap is normalised; partial values blend linearly between the channel definitions.
+    Custom colours are composited over the cached base tint with Pillow's C-level mask paste
+    (fast, a few ms), so interactive colour picking stays responsive.  Opacity is never changed.
     """
     mask_rel = (mask_rel or "").replace("\\", "/")
-    src = os.path.join(workspace, mask_rel)
-    try:
-        mt = int(os.path.getmtime(src))
-    except OSError:
-        mt = 0
-    col_hex = normalize_glass_colors(colors)
-    col_lin = {k: (_hex_linear(v) if v else None) for k, v in col_hex.items()}
-    any_col = any(col_lin.values())
-    raw = json.dumps(params or {}, sort_keys=True, separators=(",", ":"))
-    raw_c = json.dumps(col_hex if any_col else {}, sort_keys=True, separators=(",", ":"))
-    key = hashlib.sha1(("glass3|%s|%d|%s|%d|%s" % (mask_rel, mt, raw, maxsize, raw_c)).encode("utf-8")).hexdigest()[:20]
     os.makedirs(cache_dir, exist_ok=True)
-    tp = os.path.join(cache_dir, key + "_tint.png")
-    ap = os.path.join(cache_dir, key + "_alpha.png")
-    if os.path.exists(tp) and os.path.exists(ap):
-        return {"tint": tp, "alpha": ap}
+    col_hex = normalize_glass_colors(colors)
+    want = {k: v for k, v in col_hex.items() if v}
     with _cache_lock:
-        if os.path.exists(tp) and os.path.exists(ap):
+        tp, ap = _glass_base_files(workspace, cache_dir, mask_rel, params, maxsize)
+        if not want:
             return {"tint": tp, "alpha": ap}
+        raw_c = json.dumps(want, sort_keys=True, separators=(",", ":"))
+        ckey = hashlib.sha1((os.path.basename(tp) + "|" + raw_c).encode("utf-8")).hexdigest()[:20]
+        ct = os.path.join(cache_dir, ckey + "_tint.png")
+        if os.path.exists(ct):
+            return {"tint": ct, "alpha": ap}
         try:
-            im = Image.open(src).convert("RGB")
-            if max(im.size) > maxsize:
-                sc = maxsize / float(max(im.size))
-                im = im.resize((max(1, int(im.width * sc)), max(1, int(im.height * sc))), Image.LANCZOS)
-            w, h = im.size
-            px = im.load()
-            tint = Image.new("RGB", (w, h), (0, 0, 0))
-            alpha = Image.new("RGB", (w, h), (0, 0, 0))
-            tpx, apx = tint.load(), alpha.load()
-            p = params or {}
-            fc = [clamp(float(x)) for x in p.get("frameColor", [0.0556, 0.0556, 0.061])[:3]]
-            lc = [clamp(float(x)) for x in p.get("lineColor", [0.238, 0.082, 0.004])[:3]]
-            bc = [clamp(float(x)) for x in p.get("backColor", [0.030, 0.012, 0.012])[:3]]
-            cc = [clamp(float(x)) for x in p.get("clearColor", [0.109, 0.141, 0.162])[:3]]
-            fo = clamp(float(p.get("frameOpacity", 1.0)))
-            lo = clamp(float(p.get("lineOpacity", 0.5)))
-            bo = clamp(float(p.get("backOpacity", 0.7)))
-            co = clamp(float(p.get("clearOpacity", 0.30)))
-            cf, cr_, cw = col_lin.get("front"), col_lin.get("rear"), col_lin.get("window")
-            for y in range(h):
-                for x in range(w):
-                    r, g, b = px[x, y]
-                    wr, wg, wb = r / 255.0, g / 255.0, b / 255.0
-                    ssum = wr + wg + wb
-                    if ssum > 1.0:
-                        wr, wg, wb, wc = wr / ssum, wg / ssum, wb / ssum, 0.0
-                    else:
-                        wc = 1.0 - ssum
-                    cr = wr * fc[0] + wg * lc[0] + wb * bc[0] + wc * cc[0]
-                    cg = wr * fc[1] + wg * lc[1] + wb * bc[1] + wc * cc[1]
-                    cb = wr * fc[2] + wg * lc[2] + wb * bc[2] + wc * cc[2]
-                    al = wr * fo + wg * lo + wb * bo + wc * co
-                    if any_col:
-                        # Region weights from the mask channels (independent of the Frame/Line/Back
-                        # bake above): G = front lamp glass, B = rear lamp glass, rest = windows.
-                        gf, gb = g / 255.0, b / 255.0
-                        s2 = gf + gb
-                        if s2 > 1.0:
-                            gf, gb = gf / s2, gb / s2
-                        gw = 1.0 - gf - gb
-                        w_front = gf if cf else 0.0
-                        w_rear = gb if cr_ else 0.0
-                        w_win = gw if cw else 0.0
-                        w_base = 1.0 - w_front - w_rear - w_win
-                        nr = cr * w_base + (cf[0] * w_front if cf else 0.0) + (cr_[0] * w_rear if cr_ else 0.0) + (cw[0] * w_win if cw else 0.0)
-                        ng = cg * w_base + (cf[1] * w_front if cf else 0.0) + (cr_[1] * w_rear if cr_ else 0.0) + (cw[1] * w_win if cw else 0.0)
-                        nb = cb * w_base + (cf[2] * w_front if cf else 0.0) + (cr_[2] * w_rear if cr_ else 0.0) + (cw[2] * w_win if cw else 0.0)
-                        cr, cg, cb = nr, ng, nb
-                    tpx[x, y] = (_srgb_byte(cr), _srgb_byte(cg), _srgb_byte(cb))
-                    gv = int(round(clamp(al) * 255))
-                    apx[x, y] = (gv, gv, gv)
-            tmp = tp + ".tmp.png"; tint.save(tmp, "PNG", optimize=True); os.replace(tmp, tp)
-            tmp = ap + ".tmp.png"; alpha.save(tmp, "PNG", optimize=True); os.replace(tmp, ap)
-            return {"tint": tp, "alpha": ap}
+            tint = Image.open(tp).convert("RGB")
+            w, h = tint.size
+            msk = Image.open(os.path.join(workspace, mask_rel)).convert("RGB")
+            if msk.size != (w, h):
+                msk = msk.resize((w, h), Image.LANCZOS)
+            g = msk.getchannel("G")   # front lamp glass mask
+            b = msk.getchannel("B")   # rear lamp glass mask
+            if "window" in want:
+                win_mask = ImageChops.invert(ImageChops.lighter(g, b))
+                tint.paste(_hex_rgb255(want["window"]), mask=win_mask)
+            if "front" in want:
+                tint.paste(_hex_rgb255(want["front"]), mask=g)
+            if "rear" in want:
+                tint.paste(_hex_rgb255(want["rear"]), mask=b)
+            tmp = ct + ".tmp.png"; tint.save(tmp, "PNG", optimize=True); os.replace(tmp, ct)
+            return {"tint": ct, "alpha": ap}
         except Exception:
-            im = Image.new("RGB", (64, 64), (16, 18, 22)); im.save(tp, "PNG")
-            im = Image.new("RGB", (64, 64), (64, 64, 64)); im.save(ap, "PNG")
-            return {"tint": tp, "alpha": ap}
+            Image.new("RGB", (64, 64), (16, 18, 22)).save(ct, "PNG")
+            return {"tint": ct, "alpha": ap}
+
+
+def _hex_rgb255(h):
+    h = str(h).strip().lstrip("#")
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))

@@ -311,6 +311,7 @@ class Viewer {
     const maps = plateTex ? Object.assign({}, spec.maps || {}, { diffuse: plateTex.url }) : (spec.maps || {});
     const uvSpec = spec.uv || {};
     const hooks = [];
+    let customTintEntry = null;
     if (kind === 'paint') {
       this.matCache.set(cacheKey, this.paintMat);
       return this.paintMat;
@@ -335,10 +336,13 @@ class Viewer {
       const anyCustom = anyCustomGlass;
       const hasTint = !!maps.glassTint;
       const hasAlpha = !!maps.glassAlpha;
-      const fallbackColor = anyCustom ? new THREE.Color(anyCustom ? gcolors.front || gcolors.rear || gcolors.window : '#1c2028')
-        : new THREE.Color().setRGB(c[0], c[1], c[2], THREE.SRGBColorSpace);
+      // While textures load, use the original MAT_Glass clear colour (never flat white):
+      // the default baked tint is shown first and then swapped for the masked custom tint.
+      const baseColor = new THREE.Color().setRGB(c[0], c[1], c[2], THREE.SRGBColorSpace);
+      const fallbackColor = hasTint ? baseColor
+        : (anyCustom ? new THREE.Color(gcolors.window || gcolors.front || gcolors.rear || '#1c2028') : baseColor);
       mat = new THREE.MeshPhysicalMaterial({
-        color: hasTint ? 0xffffff : fallbackColor,
+        color: fallbackColor,
         metalness: 0.0, roughness: spec.roughness == null ? 0.04 : spec.roughness,
         transparent: true, opacity: hasAlpha ? 1.0 : (spec.opacity == null ? 0.30 : spec.opacity),
         clearcoat: 1.0, clearcoatRoughness: 0.03, envMapIntensity: 1.2, depthWrite: false, side: THREE.DoubleSide,
@@ -348,16 +352,18 @@ class Viewer {
         const ga = load('glassAlpha', true, false); if (ga) mat._glassAlpha = ga;
       }
       if (hasTint) {
-        let tintUrl = maps.glassTint;
+        const chT = Number(uvSpec.glassTint != null ? uvSpec.glassTint : 1);
+        // Placeholder: default baked tint (cached from the stock render) until custom arrives.
+        const baseTint = load('glassTint', false, false);
+        if (baseTint) mat._glassTint = baseTint;
         if (anyCustom) {
+          let tintUrl = maps.glassTint;
           const gcObj = {};
           for (const k of gkeys) gcObj[k] = gcolors[k] || null;
           const b64 = btoa(JSON.stringify(gcObj)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
           tintUrl += (tintUrl.includes('?') ? '&' : '?') + 'gc=' + b64;
+          customTintEntry = this._tex(tintUrl, false, false, chT);
         }
-        const chT = Number(uvSpec.glassTint != null ? uvSpec.glassTint : 1);
-        const gt = this._tex(tintUrl, false, false, chT);
-        if (gt) { hooks.push(gt); mat._glassTint = gt; }
       }
     } else if (kind === 'light') {
       mat = new THREE.MeshStandardMaterial({
@@ -434,6 +440,11 @@ class Viewer {
     };
     applyBase();
     for (const h of hooks) if (!h.tex) h.cbs.push(() => applyBase());
+    if (customTintEntry) {
+      // Swap from the placeholder default tint to the mask-coloured tint once it is ready.
+      const swapCustom = () => { mat._glassTint = customTintEntry; applyBase(); };
+      if (customTintEntry.tex) swapCustom(); else customTintEntry.cbs.push(swapCustom);
+    }
     mat.name = anyCustomGlass ? `${name} (glass custom)` : (plateTex ? `${name} (${plateTex.id || 'tex'})` : name);
     this.matCache.set(cacheKey, mat);
     return mat;
@@ -2029,18 +2040,24 @@ function setGlassColorLive(key, hex) {
   if (!S.cfg.glassColors) S.cfg.glassColors = { front: null, rear: null, window: null };
   S.cfg.glassColors[key] = h;
   S.presetId = null;
-  S.viewer.refreshGlassColors(S.cfg.glassColors);
   const state = $(`[data-glass-state="${key}"]`); if (state) state.textContent = `自定义 ${h.toUpperCase()}`;
   const pick = $(`input.glass-picker[data-glass="${key}"]`);
   if (pick) { pick.value = h; const wrap = pick.closest('.paint-picker'); if (wrap) wrap.style.background = h; }
   const rb = $('#resetGlassColors'); if (rb) rb.disabled = false;
   updateMeta();
+  // Native colour pickers fire ``input`` continuously while dragging.  Debounce so only the
+  // settled colour requests a freshly masked tint, instead of queueing dozens of bakes.
+  clearTimeout(S._glassTimer);
+  S._glassTimer = setTimeout(() => {
+    if (S.viewer) S.viewer.refreshGlassColors(S.cfg.glassColors);
+  }, 45);
 }
 
 function resetGlassColors() {
   if (!S.cfg.glassColors) S.cfg.glassColors = { front: null, rear: null, window: null };
   for (const k of GLASS_KEYS) S.cfg.glassColors[k] = null;
   S.presetId = null;
+  clearTimeout(S._glassTimer);
   S.viewer.refreshGlassColors(S.cfg.glassColors);
   renderPanel(); updateMeta();
   toast('已恢复默认玻璃颜色');
