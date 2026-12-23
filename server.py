@@ -472,6 +472,13 @@ def sanitize_config(m, cfg):
 
     out["glassColors"] = {k: _hexcol(gc_src.get(k), gc_def.get(k)) for k in ("front", "rear", "window")}
 
+    # spoiler mount redundancy/manual adjustment
+    sa_src = cfg.get("spoilerAdj") if isinstance(cfg.get("spoilerAdj"), dict) else {}
+    sa_def = d.get("spoilerAdj") if isinstance(d.get("spoilerAdj"), dict) else {}
+    sa_en = sa_src.get("enabled") if isinstance(sa_src.get("enabled"), bool) else bool(sa_def.get("enabled", False))
+    out["spoilerAdj"] = dict(enabled=bool(sa_en),
+                             **scanner.normalize_mount_adj(sa_src if sa_src else sa_def, 1500.0))
+
     # wheels
     sw = cfg.get("wheels") if isinstance(cfg.get("wheels"), dict) else {}
     dw = d["wheels"]
@@ -527,6 +534,10 @@ def sanitize_config(m, cfg):
         "hubOffsetRear": int(round(_f(sw.get("hubOffsetRear"), dw.get("hubOffsetRear", 0), -150.0, 150.0))),
         "brakeOffsetFront": int(round(_f(sw.get("brakeOffsetFront"), dw.get("brakeOffsetFront", 0), -150.0, 150.0))),
         "brakeOffsetRear": int(round(_f(sw.get("brakeOffsetRear"), dw.get("brakeOffsetRear", 0), -150.0, 150.0))),
+        # redundant/manual wheel layout (mm; symmetric left/right around z=0)
+        "manual": scanner.normalize_wheel_manual(
+            sw.get("manual") if isinstance(sw.get("manual"), dict) else dw.get("manual"),
+            dw.get("manual") if isinstance(dw.get("manual"), dict) else {}),
     }
 
     # license plates: model from Common/License + independent front / rear install toggles
@@ -540,11 +551,18 @@ def sanitize_config(m, cfg):
     ptex = sp.get("texture")
     if ptex not in tids:
         ptex = None
+    red_src = sp.get("redundant")
+    redundant = bool(red_src) if isinstance(red_src, bool) else bool(dp.get("redundant", False))
+    fadj = scanner.normalize_mount_adj(sp.get("frontAdj") if isinstance(sp.get("frontAdj"), dict) else dp.get("frontAdj"), 500.0)
+    radj = scanner.normalize_mount_adj(sp.get("rearAdj") if isinstance(sp.get("rearAdj"), dict) else dp.get("rearAdj"), 500.0)
     out["plates"] = {
         "model": model,
         "texture": ptex,
         "front": bool(sp.get("front", dp.get("front", False))),
         "rear": bool(sp.get("rear", dp.get("rear", False))),
+        "redundant": redundant,
+        "frontAdj": fadj,
+        "rearAdj": radj,
     }
     return out
 
@@ -618,7 +636,11 @@ def describe_config(m, cfg):
     labels = []
     slot_map = {s["id"]: s for s in m["slots"]}
     rear = next((o for o in (slot_map.get("rear_kit") or {}).get("options", []) if o["id"] == cfg["parts"].get("rear_kit")), None)
-    has_spoiler_sock = bool(((rear or {}).get("sockets") or {}).get("Spoiler", {}).get("matrix"))
+    _sp_e = ((rear or {}).get("sockets") or {}).get("Spoiler") or {}
+    _sp_m = _sp_e.get("matrix")
+    _sp_src = _sp_e.get("source") or ("socket" if _sp_m else "missing")
+    _sp_on = bool((cfg.get("spoilerAdj") or {}).get("enabled"))
+    has_spoiler_sock = bool(_sp_m) and (_sp_src != "missing" or _sp_on)
     for slot in m["slots"]:
         if slot["id"] == "common_spoiler":
             continue  # universal spoiler is emitted via accessories (mounted on the rear kit socket)
@@ -636,7 +658,9 @@ def describe_config(m, cfg):
     hub = next((o for o in m["wheels"]["hubs"] if o["id"] == cfg["wheels"]["hub"]), None)
     tyre = next((o for o in m["wheels"]["tyres"] if o["id"] == cfg["wheels"]["tyre"]), None)
     wh = cfg["wheels"]
-    if not m["wheels"]["available"]:
+    _wman = wh.get("manual") or {}
+    _wman_on = bool(_wman.get("enabled"))
+    if not m["wheels"]["available"] and not _wman_on:
         wheels = "轮组不可用（缺根骨架）"
     else:
         def fmt_t(d):
@@ -647,6 +671,12 @@ def describe_config(m, cfg):
         if wh.get("staggered"):
             wheels += " / " + fmt_t(wh["rear"])
     extras = []
+    if _wman_on:
+        _wdef = (m.get("defaultConfig") or {}).get("wheels", {}).get("manual") or {}
+        if not m["wheels"]["available"] or any(_wman.get(k) != _wdef.get(k) for k in scanner.WHEEL_MANUAL_KEYS):
+            extras.append("轮位手动兼容 前轴 X%+d/Y%d/±Z%d · 后轴 X%+d/Y%d/±Z%d mm" % (
+                int(_wman.get("frontX", 0)), int(_wman.get("frontY", 0)), int(_wman.get("frontZ", 0)),
+                int(_wman.get("rearX", 0)), int(_wman.get("rearY", 0)), int(_wman.get("rearZ", 0))))
     rf = int(round(float(wh.get("rideHeightFront") or 0)))
     rr = int(round(float(wh.get("rideHeightRear") or 0)))
     if rf or rr:
@@ -701,12 +731,17 @@ def build_plan(m, cfg, options, job_id, label):
         if sid == "spoiler" and opt.get("mount"):
             # Series / Tuning spoilers are authored around the origin and ride on the *current*
             # rear kit's Spoiler socket (position + rotation + scale), like universal wings.
+            # The redundant/manual spoiler adjustment also applies here (same as universal wings).
             sock = rear_sock.get("Spoiler") or {}
             sm = sock.get("matrix")
-            if not sm:
-                continue  # current rear kit exposes no wing mount -> wing is not installed
+            sp_src = sock.get("source") or ("socket" if sm else "missing")
+            sp_raw = cfg.get("spoilerAdj") or {}
+            sp_on = bool(sp_raw.get("enabled"))
+            if not sm or (sp_src == "missing" and not sp_on):
+                continue  # no usable wing mount -> wing is not installed
+            use_m = scanner.adjust_mount_matrix(sm, sp_raw, 1500.0) if sp_on else list(sm)
             pe["mount"] = {"type": "bone", "bone": sock.get("bone") or opt["mount"].get("bone"),
-                           "matrix": list(sm)}
+                           "matrix": use_m}
         elif opt.get("mount"):
             pe["mount"] = {"type": opt["mount"].get("type", "bone"), "bone": opt["mount"].get("bone"),
                            "matrix": list(opt["mount"]["matrix"])}
@@ -735,13 +770,16 @@ def build_plan(m, cfg, options, job_id, label):
     disk = w["disk"]
     wheel_plan = None
     car_pose = {"quat": [0.0, 0.0, 0.0, 1.0], "translation": [0.0, 0.0, 0.0]}
-    if w["available"] and hub and tyre:
+    _manual = cw.get("manual") or {}
+    _manual_on = bool(_manual.get("enabled"))
+    _centers = scanner.manual_wheel_centers(_manual) if _manual_on else w.get("centers")
+    if (w["available"] or _manual_on) and _centers and hub and tyre:
         corners = {}
-        centers = w["centers"]
+        centers = _centers
         ground_place = bool(cw.get("groundPlace", True))
         ride_f = float(cw.get("rideHeightFront", 0.0)) / 1000.0   # + raises the body relative to the wheels
         ride_r = float(cw.get("rideHeightRear", 0.0)) / 1000.0
-        kit_track = kit_track_offsets(m, cfg["parts"])
+        kit_track = {"front": 0.0, "rear": 0.0} if _manual_on else kit_track_offsets(m, cfg["parts"])
         hub_off = {"front": float(cw.get("hubOffsetFront", 0)) / 1000.0,
                    "rear": float(cw.get("hubOffsetRear", 0)) / 1000.0}
         brake_off = {"front": float(cw.get("brakeOffsetFront", 0)) / 1000.0,
@@ -824,7 +862,7 @@ def build_plan(m, cfg, options, job_id, label):
         # lower front ride height lift that axle and pitch the body like a real car (same in preview).
         car_pose = solve_ground_pose(contacts)
         wheel_plan = {"corners": corners, "front": cw["front"], "rear": cw["rear"], "staggered": cw["staggered"],
-                      "groundPlace": ground_place, "pose": car_pose,
+                      "groundPlace": ground_place, "pose": car_pose, "manual": _manual_on,
                       "rideHeightFront": int(cw.get("rideHeightFront") or 0),
                       "rideHeightRear": int(cw.get("rideHeightRear") or 0),
                       "kitTrack": {k: round(v, 4) for k, v in kit_track.items()},
@@ -981,7 +1019,8 @@ def build_plan(m, cfg, options, job_id, label):
         "wheels": wheel_plan, "rootGltf": m["skeleton"]["rootGltf"], "glassColors": glass_colors,
         # rigid whole-car resting pose (glTF frame: quat + translation) standing on the tyres
         "carPose": car_pose, "carLift": round(float(car_pose["translation"][1]), 5),
-        "hasWheelData": bool(w["available"]), "wheelsMissingReason": None if w["available"] else "该车未导出根骨架/轮位，无法摆放轮组",
+        "hasWheelData": bool(wheel_plan),
+        "wheelsMissingReason": None if wheel_plan else "该车未导出根骨架/轮位；可开启轮组冗余兼容模式手动指定轮位",
         "skeletonBones": m["skeleton"]["bones"],
         "materials": materials, "animations": anims,
         "options": {"lods": lods, "openBlender": bool((options or {}).get("openBlender", True)),

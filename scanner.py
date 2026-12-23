@@ -1246,6 +1246,250 @@ def front_plate_mount(path, plate_height=0.32, clearance=0.004):
     return {"matrix": mat4_to_cols(compose_trs(pos, q, [1.0, 1.0, 1.0])), "surfaceX": round(x_surface, 4)}
 
 
+# ---------------------------------------------------------------------------
+# Redundant / manual mounts (license plate, spoiler, wheels)
+# ---------------------------------------------------------------------------
+MOUNT_ADJ_KEYS = ("dx", "dy", "dz", "rx", "ry", "rz", "scale")
+WHEEL_MANUAL_KEYS = ("frontX", "frontY", "frontZ", "rearX", "rearY", "rearZ")
+WHEEL_MANUAL_BOUNDS = {
+    "frontX": (-3000.0, 3000.0), "frontY": (-200.0, 1500.0), "frontZ": (50.0, 1500.0),
+    "rearX": (-3000.0, 3000.0), "rearY": (-200.0, 1500.0), "rearZ": (50.0, 1500.0),
+}
+
+
+def _safe_float(v, default=0.0):
+    try:
+        x = float(v)
+        if math.isnan(x) or math.isinf(x):
+            return default
+        return x
+    except Exception:
+        return default
+
+
+def normalize_mount_adj(src, limit_pos=1500.0):
+    """Normalise a manual mount adjustment: offsets mm, rotations deg (Euler XYZ), scale factor."""
+    src = src if isinstance(src, dict) else {}
+    out = {}
+    for k in ("dx", "dy", "dz"):
+        out[k] = round(max(-limit_pos, min(limit_pos, _safe_float(src.get(k), 0.0))), 1)
+    for k in ("rx", "ry", "rz"):
+        out[k] = round(max(-180.0, min(180.0, _safe_float(src.get(k), 0.0))), 2)
+    out["scale"] = round(max(0.4, min(3.0, _safe_float(src.get("scale"), 1.0))), 3)
+    return out
+
+
+def normalize_wheel_manual(src, fallback=None):
+    """Normalise manual wheel layout config (mm; left/right mirrored around z=0)."""
+    src = src if isinstance(src, dict) else {}
+    fb = fallback if isinstance(fallback, dict) else {}
+    enabled = src.get("enabled") if isinstance(src.get("enabled"), bool) else bool(fb.get("enabled", False))
+    out = {"enabled": enabled}
+    for k in WHEEL_MANUAL_KEYS:
+        lo, hi = WHEEL_MANUAL_BOUNDS[k]
+        val = _safe_float(src.get(k), _safe_float(fb.get(k), 0.0))
+        out[k] = int(round(max(lo, min(hi, val))))
+    return out
+
+
+def manual_wheel_centers(manual):
+    """Manual config (mm) -> glTF-frame wheel centers in metres (FL/FR/RL/RR)."""
+    m = normalize_wheel_manual(manual)
+    fx, fy, fz = m["frontX"] / 1000.0, m["frontY"] / 1000.0, abs(m["frontZ"]) / 1000.0
+    rx, ry, rz = m["rearX"] / 1000.0, m["rearY"] / 1000.0, abs(m["rearZ"]) / 1000.0
+    return {"FL": [fx, fy, -fz], "FR": [fx, fy, fz], "RL": [rx, ry, -rz], "RR": [rx, ry, rz]}
+
+
+def _mat_scale(c):
+    return math.sqrt(float(c[0]) ** 2 + float(c[1]) ** 2 + float(c[2]) ** 2)
+
+
+def _quat_from_rotmat(r):
+    tr = r[0][0] + r[1][1] + r[2][2]
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        w = 0.25 * s
+        x = (r[2][1] - r[1][2]) / s
+        y = (r[0][2] - r[2][0]) / s
+        z = (r[1][0] - r[0][1]) / s
+    elif r[0][0] > r[1][1] and r[0][0] > r[2][2]:
+        s = math.sqrt(1.0 + r[0][0] - r[1][1] - r[2][2]) * 2.0
+        w = (r[2][1] - r[1][2]) / s
+        x = 0.25 * s
+        y = (r[0][1] + r[1][0]) / s
+        z = (r[0][2] + r[2][0]) / s
+    elif r[1][1] > r[2][2]:
+        s = math.sqrt(1.0 + r[1][1] - r[0][0] - r[2][2]) * 2.0
+        w = (r[0][2] - r[2][0]) / s
+        x = (r[0][1] + r[1][0]) / s
+        y = 0.25 * s
+        z = (r[1][2] + r[2][1]) / s
+    else:
+        s = math.sqrt(1.0 + r[2][2] - r[0][0] - r[1][1]) * 2.0
+        w = (r[1][0] - r[0][1]) / s
+        x = (r[0][2] + r[2][0]) / s
+        y = (r[1][2] + r[2][1]) / s
+        z = 0.25 * s
+    n = math.sqrt(x * x + y * y + z * z + w * w) or 1.0
+    return (x / n, y / n, z / n, w / n)
+
+
+def mat4_decompose_cols(c):
+    """Column-major 4x4 -> (translation, quaternion xyzw, scale xyz)."""
+    m = cols_to_mat4(c)
+    pos = [m[0][3], m[1][3], m[2][3]]
+    cols = [[m[r][j] for r in range(3)] for j in range(3)]
+    sc = [math.sqrt(sum(v * v for v in col)) for col in cols]
+    if sc[0] <= 1e-9 or sc[1] <= 1e-9 or sc[2] <= 1e-9:
+        sc = [1.0, 1.0, 1.0]
+        r = [[m[i][j] for j in range(3)] for i in range(3)]
+    else:
+        r = [[cols[j][i] / sc[j] for j in range(3)] for i in range(3)]
+    return pos, _quat_from_rotmat(r), sc
+
+
+def _euler_xyz_quat(rx, ry, rz):
+    """Quaternion for THREE.Euler(rx, ry, rz, 'XYZ') = qx * qy * qz (degrees input)."""
+    hx, hy, hz = [math.radians(v) * 0.5 for v in (rx, ry, rz)]
+    qx = (math.sin(hx), 0.0, 0.0, math.cos(hx))
+    qy = (0.0, math.sin(hy), 0.0, math.cos(hy))
+    qz = (0.0, 0.0, math.sin(hz), math.cos(hz))
+    return _qmul(_qmul(qx, qy), qz)
+
+
+def adjust_mount_matrix(base_cols, adj, limit_pos=1500.0):
+    """Apply manual offsets/rotation/scale to a mount matrix (world-space TRS adjustment).
+
+    Offsets are added to the mount's world position, rotation is premultiplied (world axes,
+    Euler XYZ degrees) and scale multiplies the mount's own scale so the model scales around
+    its mount origin without moving its position.
+    """
+    a = normalize_mount_adj(adj, limit_pos)
+    pos, quat, sc = mat4_decompose_cols(base_cols)
+    dq = _euler_xyz_quat(a["rx"], a["ry"], a["rz"])
+    q = _qmul(dq, quat)
+    pos = [pos[0] + a["dx"] * 0.001, pos[1] + a["dy"] * 0.001, pos[2] + a["dz"] * 0.001]
+    sc = [v * a["scale"] for v in sc]
+    return mat4_to_cols(compose_trs(pos, q, sc))
+
+
+_POINTS_CACHE = {}
+
+
+def gltf_world_points(path):
+    """Cached world-space vertex list (glTF frame, metres) for a part glTF."""
+    p = Path(path)
+    try:
+        key = (str(p.resolve()), p.stat().st_mtime_ns)
+    except OSError:
+        return []
+    if key in _POINTS_CACHE:
+        return _POINTS_CACHE[key]
+    pts = []
+    try:
+        j = load_gltf(p)
+        nodes, worlds = gltf_nodes_world(j)
+        bufs = _gltf_buffers(j, p)
+        for i, n in enumerate(nodes):
+            if "mesh" not in n:
+                continue
+            w = worlds.get(i)
+            if w is None:
+                continue
+            for pr in j["meshes"][n["mesh"]].get("primitives", []):
+                ai = pr.get("attributes", {}).get("POSITION")
+                if ai is None:
+                    continue
+                try:
+                    pos = _acc_floats(j, bufs, ai, 3)
+                except Exception:
+                    continue
+                r00, r01, r02, tx = w[0]
+                r10, r11, r12, ty = w[1]
+                r20, r21, r22, tz = w[2]
+                for x, y, z in pos:
+                    pts.append((r00 * x + r01 * y + r02 * z + tx,
+                                r10 * x + r11 * y + r12 * z + ty,
+                                r20 * x + r21 * y + r22 * z + tz))
+    except Exception:
+        pts = []
+    _POINTS_CACHE[key] = pts
+    return pts
+
+
+def rear_plate_mount(path, plate_height=0.40, clearance=0.008):
+    """Geometry-derived rear plate anchor (used when the License socket is missing or inside body).
+
+    Picks the rear-most bumper surface near the centre line around ``plate_height`` and orients
+    the plate with its textured face toward local -X (identity rotation = facing backwards).
+    """
+    pts = gltf_world_points(path)
+    if not pts:
+        return None
+
+    def pick(h):
+        cand = sorted(p[0] for p in pts if abs(p[2]) <= 0.18 and abs(p[1] - h) <= 0.10)
+        if len(cand) < 4:
+            return None
+        k = min(8, max(4, len(cand) // 25))
+        return sum(cand[:k]) / float(k)
+
+    x_surface = pick(plate_height)
+    if x_surface is None:
+        for dh in (0.06, -0.06, 0.12, -0.12):
+            x_surface = pick(plate_height + dh)
+            if x_surface is not None:
+                break
+    if x_surface is None:
+        x_surface = min(p[0] for p in pts)
+    pos = [x_surface - clearance, plate_height, 0.0]
+    mat = mat4_to_cols(compose_trs(pos, (0.0, 0.0, 0.0, 1.0), [1.0, 1.0, 1.0]))
+    return {"matrix": mat, "surfaceX": round(x_surface, 4)}
+
+
+def rear_spoiler_anchor(path, x_from_rear=0.16, clearance=0.015, scale=1.0):
+    """Geometry-derived rear deck anchor for universal spoilers (bottom-centre origin)."""
+    pts = gltf_world_points(path)
+    if not pts:
+        return None
+    xmin = min(p[0] for p in pts)
+    x0 = xmin + x_from_rear
+    ys = [p[1] for p in pts if abs(p[0] - x0) <= 0.05 and abs(p[2]) <= 0.45]
+    if not ys:
+        ys = [p[1] for p in pts if abs(p[0] - x0) <= 0.10]
+    top_y = max(ys) if ys else max(p[1] for p in pts)
+    pos = [x0, top_y + clearance, 0.0]
+    mat = mat4_to_cols(compose_trs(pos, (0.0, 0.0, 0.0, 1.0), [scale, scale, scale]))
+    return {"matrix": mat, "x": round(x0, 4), "topY": round(top_y, 4), "xmin": round(xmin, 4)}
+
+
+def estimate_wheel_manual_defaults(workspace, records, front_dims, rear_dims):
+    """Estimate manual wheel positions from stock body geometry when the car has no skeleton hubs."""
+    pts = []
+    for r in records:
+        if r.get("group") == "stock" and r.get("kind") in ("base", "front_kit", "rear_kit"):
+            pts.extend(gltf_world_points(workspace / r["id"]))
+    if not pts:
+        return {"frontX": 1350, "frontY": 340, "frontZ": 820, "rearX": -1350, "rearY": 340, "rearZ": 820}
+    xmin = min(p[0] for p in pts)
+    xmax = max(p[0] for p in pts)
+    ymin = min(p[1] for p in pts)
+    halfw = max(abs(p[2]) for p in pts)
+    fr = float(front_dims.get("outer") or 29.0) * 0.0254 * 0.5
+    rr = float(rear_dims.get("outer") or 29.0) * 0.0254 * 0.5
+    fw = float(front_dims.get("width") or 338) / 1000.0
+    rw = float(rear_dims.get("width") or 338) / 1000.0
+    out = {
+        "frontX": int(round((xmax - 0.86) * 1000.0)),
+        "frontY": int(round((ymin + fr) * 1000.0)),
+        "frontZ": int(round(max(0.45, halfw - fw * 0.5 - 0.015) * 1000.0)),
+        "rearX": int(round((xmin + 0.80) * 1000.0)),
+        "rearY": int(round((ymin + rr) * 1000.0)),
+        "rearZ": int(round(max(0.45, halfw - rw * 0.5 - 0.015) * 1000.0)),
+    }
+    return normalize_wheel_manual(out)
+
+
 def slot_option(m, slot_id, opt_id):
     for s in m.get("slots", []):
         if s["id"] == slot_id:
@@ -1258,45 +1502,60 @@ def slot_option(m, slot_id, opt_id):
 def build_accessories(m, cfg):
     """Resolve mounted accessories (universal spoiler + license plates) for a config.
 
-    Returns a list of {role, id, label, matrix (column-major glTF world), materials}.  Mounts come
-    from the *currently selected* rear/front kit sockets; without a mount the accessory is skipped
-    (e.g. a rear kit that has no Spoiler socket simply cannot carry a universal wing).
+    Returns a list of {role, id, label, matrix (column-major glTF world), materials}.
+    Mounts come from the currently selected rear/front kit sockets.  ``source == 'missing'``
+    mounts carry a geometry-estimated matrix and are only installed when the corresponding
+    redundant/manual switch is enabled; ``fixed`` mounts are already auto-corrected geometry
+    anchors.  Enabled manual adjustments (offset mm / rotation deg / scale) are applied to the
+    final world matrix so preview and Blender export stay identical.
     """
     out = []
     parts = cfg.get("parts") or {}
     rear = slot_option(m, "rear_kit", parts.get("rear_kit")) or {}
     rsock = rear.get("sockets") or {}
     copt = slot_option(m, "common_spoiler", parts.get("common_spoiler"))
-    sp_m = (rsock.get("Spoiler") or {}).get("matrix")
-    if copt and copt.get("id") != "__none__" and sp_m:
+    sa_raw = cfg.get("spoilerAdj") if isinstance(cfg.get("spoilerAdj"), dict) else {}
+    sadj = normalize_mount_adj(sa_raw, 1500.0)
+    s_enabled = bool(sa_raw.get("enabled"))
+    sp_e = rsock.get("Spoiler") or {}
+    sp_m = sp_e.get("matrix")
+    sp_src = sp_e.get("source") or ("socket" if sp_m else "missing")
+    if copt and copt.get("id") != "__none__" and sp_m and (sp_src != "missing" or s_enabled):
+        mtx = adjust_mount_matrix(sp_m, sadj, 1500.0) if s_enabled else list(sp_m)
         out.append({"role": "spoiler", "slot": "common_spoiler", "id": copt["id"], "label": copt["label"],
-                    "matrix": sp_m, "materials": copt.get("materials", [])})
+                    "matrix": mtx, "materials": copt.get("materials", []),
+                    "mountSource": sp_src, "manual": s_enabled})
     pl = cfg.get("plates") or {}
     plate = next((p for p in (m.get("plates") or []) if p["id"] == pl.get("model")), None)
+    plate_red = bool(pl.get("redundant"))
     if plate:
         ptex = None
         pid = pl.get("texture")
         if pid:
             ptex = next((t for t in (m.get("plateTextures") or []) if t.get("id") == pid), None)
+
         def _plabel(side):
             return "%s%s（%s）" % (plate["label"], (" · " + ptex["label"]) if ptex else "", side)
-        rear_m = (rsock.get("License") or {}).get("matrix")
-        if pl.get("rear") and rear_m:
-            it = {"role": "plate_rear", "id": plate["id"], "label": _plabel("后"),
-                  "matrix": rear_m, "materials": plate.get("materials", [])}
-            if ptex:
-                it["plateTexture"] = ptex
-            out.append(it)
-        fopt = slot_option(m, "front_kit", parts.get("front_kit")) or {}
-        front_m = (fopt.get("frontPlate") or {}).get("matrix")
-        if pl.get("front") and front_m:
-            it = {"role": "plate_front", "id": plate["id"], "label": _plabel("前"),
-                  "matrix": front_m, "materials": plate.get("materials", [])}
-            if ptex:
-                it["plateTexture"] = ptex
-            out.append(it)
-    return out
 
+        def _add_plate(role, side, entry, adj):
+            m0 = entry.get("matrix")
+            src = entry.get("source") or ("socket" if m0 else "missing")
+            if not m0 or (src == "missing" and not plate_red):
+                return
+            mtx = adjust_mount_matrix(m0, adj, 500.0) if plate_red else list(m0)
+            it = {"role": role, "id": plate["id"], "label": _plabel(side),
+                  "matrix": mtx, "materials": plate.get("materials", []),
+                  "mountSource": src, "manual": plate_red}
+            if ptex:
+                it["plateTexture"] = ptex
+            out.append(it)
+
+        if pl.get("rear"):
+            _add_plate("plate_rear", "后", rsock.get("License") or {}, pl.get("rearAdj") or {})
+        fopt = slot_option(m, "front_kit", parts.get("front_kit")) or {}
+        if pl.get("front"):
+            _add_plate("plate_front", "前", fopt.get("frontPlate") or {}, pl.get("frontAdj") or {})
+    return out
 
 def _gltf_materials(j):
     return [m.get("name", "MAT_Unknown") for m in j.get("materials", [])]
@@ -1420,7 +1679,58 @@ def build_manifest(car, workspace=None):
             except Exception:
                 fm = None
             if fm:
+                fm["source"] = "geometry"
                 r["frontPlate"] = fm
+            else:
+                r["frontPlate"] = {"matrix": None, "source": "missing"}
+        if r["kind"] == "rear_kit":
+            # Validate the preset rear sockets against the actual rear-kit geometry:
+            #  * License socket far inside the bumper (SU7 resource has stale scaled socket data)
+            #    -> replace with a geometry-derived anchor on the rear surface and mark ``fixed``.
+            #  * License socket absent (Agera R) -> keep a geometry fallback marked ``missing``
+            #    so the redundant/manual mode can install the plate.
+            #  * Spoiler socket far forward of the tail (SU7) -> derive deck-top anchor (``fixed``).
+            #  * Spoiler socket absent -> deck-top fallback marked ``missing``.
+            try:
+                rp = rear_plate_mount(workspace / r["id"])
+            except Exception:
+                rp = None
+            lic = r["sockets"].get("License")
+            if rp:
+                if lic and lic.get("matrix"):
+                    lx = float(lic["matrix"][12])
+                    if lx > float(rp["surfaceX"]) + 0.20:
+                        raw_s = _mat_scale(lic["matrix"])
+                        mtx = rp["matrix"]
+                        if abs(raw_s - 1.0) > 0.02:
+                            mtx = adjust_mount_matrix(mtx, {"scale": raw_s}, limit_pos=0.0)
+                        r["sockets"]["License"] = {"bone": lic.get("bone") or "", "matrix": mtx,
+                                                   "source": "fixed", "original": lic["matrix"]}
+                    else:
+                        lic["source"] = "socket"
+                elif not lic:
+                    r["sockets"]["License"] = {"bone": "", "matrix": rp["matrix"], "source": "missing"}
+            elif lic is not None:
+                lic["source"] = "socket"
+            try:
+                sa = rear_spoiler_anchor(workspace / r["id"])
+            except Exception:
+                sa = None
+            sp = r["sockets"].get("Spoiler")
+            if sa:
+                if sp and sp.get("matrix"):
+                    sx = float(sp["matrix"][12])
+                    if (sx - float(sa["xmin"])) > 0.50:
+                        raw_s = _mat_scale(sp["matrix"])
+                        anchor = rear_spoiler_anchor(workspace / r["id"], scale=raw_s)
+                        r["sockets"]["Spoiler"] = {"bone": sp.get("bone") or "", "matrix": anchor["matrix"],
+                                                   "source": "fixed", "original": sp["matrix"]}
+                    else:
+                        sp["source"] = "socket"
+                elif not sp:
+                    r["sockets"]["Spoiler"] = {"bone": "", "matrix": sa["matrix"], "source": "missing"}
+            elif sp is not None:
+                sp["source"] = "socket"
 
     stock_body = {}
     stock_hub, stock_tyre, stock_brake, stock_disk = [], [], [], []
@@ -1586,7 +1896,7 @@ def build_manifest(car, workspace=None):
     has_rear_spoiler_socket = any(
         "Spoiler" in (o.get("sockets") or {})
         for s in slots if s["id"] == "rear_kit" for o in s.get("options", []))
-    if common_spoilers and has_rear_spoiler_socket:
+    if common_spoilers:
         none_opt = {"id": "__none__", "name": "", "code": "", "kind": "common_spoiler", "group": "none",
                     "label": "不安装", "tris": 0, "verts": 0, "size": [0, 0, 0], "materials": [], "stock": False}
         opts = [none_opt] + [dict(o, stock=False) for o in common_spoilers]
@@ -1932,6 +2242,7 @@ def build_manifest(car, workspace=None):
     default_paint = car["paintHint"]
 
     # ---- default config -----------------------------------------------------
+    wheel_available = bool(hubs) and skel["centers"] is not None
     default_wheel_metrics = {
         "hub": hubs[0]["metrics"] if hubs else None,
         "tyre": tyres[0]["metrics"] if tyres else None,
@@ -1964,10 +2275,50 @@ def build_manifest(car, workspace=None):
     parts_default = {s["id"]: s["stock"] for s in slots}
     default_plate = next((p["id"] for p in common_licenses if p["code"] == "CN"),
                          common_licenses[0]["id"] if common_licenses else None)
+
+    # mount status from the stock rear/front kits (socket / fixed / missing / geometry)
+    def _slot_stock(slot):
+        if not slot or not slot.get("options"):
+            return None
+        return next((o for o in slot["options"] if o.get("stock")), slot["options"][0])
+
+    _rear_stock = _slot_stock(next((x for x in slots if x["id"] == "rear_kit"), None))
+    _front_stock = _slot_stock(next((x for x in slots if x["id"] == "front_kit"), None))
+    _rsock = (_rear_stock or {}).get("sockets") or {}
+    _lic_e = _rsock.get("License") or {}
+    _sp_e = _rsock.get("Spoiler") or {}
+    _fp_e = (_front_stock or {}).get("frontPlate") or {}
+    _lic_src = _lic_e.get("source") or ("socket" if _lic_e.get("matrix") else "missing")
+    _sp_src = _sp_e.get("source") or ("socket" if _sp_e.get("matrix") else "missing")
+    _fp_src = _fp_e.get("source") or ("geometry" if _fp_e.get("matrix") else "missing")
+    mount_status = {"frontPlate": _fp_src, "rearPlate": _lic_src, "spoiler": _sp_src,
+                    "wheels": wheel_available}
+
+    # manual wheel layout defaults: stock skeleton centers when present, otherwise geometry guess
+    if skel.get("centers"):
+        _c = skel["centers"]
+        manual_defaults = {
+            "enabled": not wheel_available,
+            "frontX": int(round((_c["FL"][0] + _c["FR"][0]) * 0.5 * 1000.0)),
+            "frontY": int(round((_c["FL"][1] + _c["FR"][1]) * 0.5 * 1000.0)),
+            "frontZ": int(round((abs(_c["FL"][2]) + abs(_c["FR"][2])) * 0.5 * 1000.0)),
+            "rearX": int(round((_c["RL"][0] + _c["RR"][0]) * 0.5 * 1000.0)),
+            "rearY": int(round((_c["RL"][1] + _c["RR"][1]) * 0.5 * 1000.0)),
+            "rearZ": int(round((abs(_c["RL"][2]) + abs(_c["RR"][2])) * 0.5 * 1000.0)),
+        }
+    else:
+        manual_defaults = estimate_wheel_manual_defaults(workspace, records, front_dims, rear_dims)
+        manual_defaults["enabled"] = not wheel_available
+    manual_defaults = normalize_wheel_manual(manual_defaults)
+
     default_config = {
         "parts": parts_default,
         "paint": default_paint,
-        "plates": {"model": default_plate, "texture": None, "front": False, "rear": False},
+        "plates": {"model": default_plate, "texture": None, "front": False, "rear": False,
+                   "redundant": bool(_lic_src == "missing" or _fp_src == "missing"),
+                   "frontAdj": normalize_mount_adj({}, 500.0),
+                   "rearAdj": normalize_mount_adj({}, 500.0)},
+        "spoilerAdj": dict(enabled=bool(_sp_src == "missing"), **normalize_mount_adj({}, 1500.0)),
         "wheels": {
             "hub": hub0["id"] if hub0 else None,
             "tyre": default_tyre_id,
@@ -1983,13 +2334,13 @@ def build_manifest(car, workspace=None):
             "hubOffsetRear": 0,
             "brakeOffsetFront": 0,
             "brakeOffsetRear": 0,
+            "manual": manual_defaults,
         },
         # per-category glass colours (hex or null = original baked Frame/Line/Back/Front colours)
         "glassColors": {"front": None, "rear": None, "window": None},
     }
 
     # ---- manifest -----------------------------------------------------------
-    wheel_available = bool(hubs) and skel["centers"] is not None
     manifest = {
         "schema": 3,
         "generatedAt": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
@@ -2013,6 +2364,7 @@ def build_manifest(car, workspace=None):
         "spoilers": common_spoilers,
         "plates": common_licenses,
         "plateTextures": plate_textures,
+        "mountStatus": mount_status,
         "skeleton": {"rootGltf": root_rec["id"] if root_rec else None, "bones": root_bones},
         "defaultConfig": default_config,
         "stats": {

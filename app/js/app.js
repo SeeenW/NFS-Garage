@@ -682,6 +682,8 @@ class Viewer {
     this.manifest = manifest;
     if (!manifest) return null;
     const glassColors = this.glassColors = normGlassColors(cfg);
+    const spInfo = spoilerMountInfo(cfg);
+    const plInfo = plateMountsInfo(cfg);
     const need = new Map();
     const body = [];
     const slotOf = (sid) => (manifest.slots || []).find((s) => s.id === sid);
@@ -702,18 +704,17 @@ class Viewer {
       let mount = null;
       if (slot.id === 'spoiler' && opt.mount) {
         // Series / Tuning wings are authored around the origin and ride on the *current* rear
-        // kit's Spoiler socket (position + rotation + scale), like universal wings.
-        const sm = rearSock.Spoiler && rearSock.Spoiler.matrix;
-        if (!sm) continue; // current rear kit exposes no wing mount -> not installed
-        mount = new THREE.Matrix4().fromArray(sm);
+        // kit's Spoiler socket (position + rotation + scale), like universal wings.  The
+        // redundant/manual spoiler adjustment applies here too.
+        if (!spInfo.installable) continue;
+        mount = new THREE.Matrix4().fromArray(spInfo.matrix);
       } else if (opt.mount && opt.mount.matrix) {
         mount = new THREE.Matrix4().fromArray(opt.mount.matrix);
       }
       if (slot.id === 'common_spoiler') {
-        // universal wing: mounted on the *current* rear kit's Spoiler socket; none -> don't install
-        const sm = rearSock.Spoiler && rearSock.Spoiler.matrix;
-        if (!sm) continue;
-        mount = new THREE.Matrix4().fromArray(sm);
+        // universal wing: rear kit Spoiler socket / geometry anchor + manual redundancy adjustment
+        if (!spInfo.installable) continue;
+        mount = new THREE.Matrix4().fromArray(spInfo.matrix);
       }
       body.push({ slot, opt, mount, pruneWing: slot.id === 'rear_kit' && pruneWing });
       need.set(opt.id, opt);
@@ -725,10 +726,8 @@ class Viewer {
       ? ((manifest.plateTextures || []).find((t) => t.id === platesCfg.texture) || null) : null;
     const plateItems = [];
     if (plateDef) {
-      const lm = rearSock.License && rearSock.License.matrix;
-      if (platesCfg.rear && lm) plateItems.push({ opt: plateDef, mount: new THREE.Matrix4().fromArray(lm), role: 'plate_rear' });
-      const fm = frontOpt && frontOpt.frontPlate && frontOpt.frontPlate.matrix;
-      if (platesCfg.front && fm) plateItems.push({ opt: plateDef, mount: new THREE.Matrix4().fromArray(fm), role: 'plate_front' });
+      if (platesCfg.rear && plInfo.rear.ready) plateItems.push({ opt: plateDef, mount: new THREE.Matrix4().fromArray(plInfo.rear.matrix), role: 'plate_rear' });
+      if (platesCfg.front && plInfo.front.ready) plateItems.push({ opt: plateDef, mount: new THREE.Matrix4().fromArray(plInfo.front.matrix), role: 'plate_front' });
       if (plateItems.length) need.set(plateDef.id, plateDef);
     }
     const wp = computeWheelPlan(manifest, cfg);
@@ -1223,17 +1222,20 @@ function solveGroundPose(points) {
 
 function computeWheelPlan(m, cfg) {
   const w = m.wheels;
-  if (!w || !w.available || !w.centers) return null;
+  const manual = normWheelManual(cfg.wheels.manual, ((m.defaultConfig && m.defaultConfig.wheels) || {}).manual);
+  const manualOn = !!manual.enabled;
+  if (!w || (!((w.available && w.centers) || manualOn))) return null;
   const hub = w.hubs.find((o) => o.id === cfg.wheels.hub);
   const tyre = w.tyres.find((o) => o.id === cfg.wheels.tyre);
   const brake = w.brakes.find((o) => o.id === cfg.wheels.brake);
   const disk = w.disk;
   if (!hub || !tyre) return null;
+  const centers = manualOn ? manualWheelCenters(manual) : w.centers;
   const corners = {};
   const rideF = (Number(cfg.wheels.rideHeightFront) || 0) / 1000;   // + raises the body relative to the wheels
   const rideR = (Number(cfg.wheels.rideHeightRear) || 0) / 1000;
   const groundPlace = cfg.wheels.groundPlace !== false;
-  const kitTrack = kitTrackOffsets(cfg);
+  const kitTrack = manualOn ? { front: 0, rear: 0 } : kitTrackOffsets(cfg);
   const hubOff = { front: (Number(cfg.wheels.hubOffsetFront) || 0) / 1000, rear: (Number(cfg.wheels.hubOffsetRear) || 0) / 1000 };
   const brakeOff = { front: (Number(cfg.wheels.brakeOffsetFront) || 0) / 1000, rear: (Number(cfg.wheels.brakeOffsetRear) || 0) / 1000 };
   const dwDef = (m.defaultConfig && m.defaultConfig.wheels) || {};
@@ -1248,7 +1250,7 @@ function computeWheelPlan(m, cfg) {
   for (const corner of ['FL', 'FR', 'RL', 'RR']) {
     const axle = corner[0] === 'F' ? 'front' : 'rear';
     const dims = cfg.wheels[axle];
-    const c = w.centers[corner];
+    const c = centers[corner];
     const hm = (hub.metrics && (hub.metrics[axle] || hub.metrics.front)) || { diameter: 0.483, width: 0.33, outerRadius: 0.2415 };
     const tm = (tyre.metrics && (tyre.metrics[axle] || tyre.metrics.front)) || { diameter: 0.744, width: 0.338, innerRadius: 0.2415, outerRadius: 0.372 };
     const hOuter = Math.max(0.08, hm.outerRadius || (hm.diameter || 0.483) * 0.5);
@@ -1299,7 +1301,7 @@ function computeWheelPlan(m, cfg) {
   }
   const pose = solveGroundPose(contacts);
   return { corners, rideHeightFront: Number(cfg.wheels.rideHeightFront) || 0, rideHeightRear: Number(cfg.wheels.rideHeightRear) || 0,
-    groundPlace, pose, kitTrack };
+    groundPlace, pose, kitTrack, manual: manualOn };
 }
 
 function dimsFromMetrics(hub, tyre, axle = 'front') {
@@ -1366,18 +1368,152 @@ function slotOptionOf(slotId, optId) {
   return s ? (s.options.find((o) => o.id === optId) || null) : null;
 }
 
+/* ---------- redundant / manual mount helpers ---------- */
+const ADJ_KEYS = ['dx', 'dy', 'dz', 'rx', 'ry', 'rz', 'scale'];
+const WHEEL_MANUAL_KEYS = ['frontX', 'frontY', 'frontZ', 'rearX', 'rearY', 'rearZ'];
+const WHEEL_MANUAL_BOUNDS = {
+  frontX: [-3000, 3000], frontY: [-200, 1500], frontZ: [50, 1500],
+  rearX: [-3000, 3000], rearY: [-200, 1500], rearZ: [50, 1500],
+};
+
+function normMountAdj(src, limitPos = 1500) {
+  const s = (src && typeof src === 'object') ? src : {};
+  const num = (v, fb) => (Number.isFinite(Number(v)) ? Number(v) : fb);
+  const o = {};
+  for (const k of ['dx', 'dy', 'dz']) o[k] = Math.max(-limitPos, Math.min(limitPos, num(s[k], 0)));
+  for (const k of ['rx', 'ry', 'rz']) o[k] = Math.max(-180, Math.min(180, num(s[k], 0)));
+  o.scale = Math.max(0.4, Math.min(3.0, num(s.scale, 1)));
+  return o;
+}
+
+function normWheelManual(src, fb) {
+  const s = (src && typeof src === 'object') ? src : {};
+  const d = (fb && typeof fb === 'object') ? fb
+    : (((S.manifest && S.manifest.defaultConfig && S.manifest.defaultConfig.wheels) || {}).manual || {});
+  const out = { enabled: typeof s.enabled === 'boolean' ? s.enabled : !!d.enabled };
+  for (const k of WHEEL_MANUAL_KEYS) {
+    const [lo, hi] = WHEEL_MANUAL_BOUNDS[k];
+    const v = Number(s[k]), dv = Number(d[k]);
+    out[k] = Math.round(Math.max(lo, Math.min(hi, Number.isFinite(v) ? v : (Number.isFinite(dv) ? dv : 0))));
+  }
+  return out;
+}
+
+function ensurePlatesCfg() {
+  const def = clone((S.manifest && S.manifest.defaultConfig && S.manifest.defaultConfig.plates)
+    || { model: null, texture: null, front: false, rear: false, redundant: false });
+  if (!S.cfg.plates || typeof S.cfg.plates !== 'object') S.cfg.plates = def;
+  const p = S.cfg.plates;
+  if (typeof p.redundant !== 'boolean') p.redundant = !!def.redundant;
+  p.frontAdj = normMountAdj(p.frontAdj && typeof p.frontAdj === 'object' ? p.frontAdj : def.frontAdj, 500);
+  p.rearAdj = normMountAdj(p.rearAdj && typeof p.rearAdj === 'object' ? p.rearAdj : def.rearAdj, 500);
+  return p;
+}
+
+function ensureSpoilerAdj() {
+  const def = (S.manifest && S.manifest.defaultConfig && S.manifest.defaultConfig.spoilerAdj) || {};
+  const raw = (S.cfg.spoilerAdj && typeof S.cfg.spoilerAdj === 'object') ? S.cfg.spoilerAdj : {};
+  const out = normMountAdj(raw.dx !== undefined ? raw : def, 1500);
+  out.enabled = typeof raw.enabled === 'boolean' ? raw.enabled : !!def.enabled;
+  S.cfg.spoilerAdj = out;
+  return out;
+}
+
+function ensureWheelManual() {
+  if (!S.cfg.wheels) return null;
+  const def = (S.manifest.defaultConfig.wheels || {}).manual || {};
+  S.cfg.wheels.manual = normWheelManual(S.cfg.wheels.manual, def);
+  return S.cfg.wheels.manual;
+}
+
+function manualWheelCenters(manual) {
+  const m = normWheelManual(manual);
+  const fx = m.frontX / 1000, fy = m.frontY / 1000, fz = Math.abs(m.frontZ) / 1000;
+  const rx = m.rearX / 1000, ry = m.rearY / 1000, rz = Math.abs(m.rearZ) / 1000;
+  return { FL: [fx, fy, -fz], FR: [fx, fy, fz], RL: [rx, ry, -rz], RR: [rx, ry, rz] };
+}
+
+function mountEntry(opt, key) {
+  const e = ((opt && opt.sockets) || {})[key];
+  if (!e || !e.matrix) return { matrix: null, source: 'missing' };
+  return { matrix: e.matrix, source: e.source || 'socket' };
+}
+
+function frontPlateEntry(front) {
+  const e = front && front.frontPlate;
+  if (!e || !e.matrix) return { matrix: null, source: 'missing' };
+  return { matrix: e.matrix, source: e.source || 'geometry' };
+}
+
+// World-space TRS adjustment matching scanner.adjust_mount_matrix() exactly:
+// offsets mm, Euler XYZ degrees, uniform scale around the mount origin.
+function adjustMountMatrix(baseArr, adj, limitPos = 1500) {
+  const a = normMountAdj(adj, limitPos);
+  const m = new THREE.Matrix4().fromArray(baseArr);
+  const p = new THREE.Vector3(), q = new THREE.Quaternion(), s = new THREE.Vector3();
+  m.decompose(p, q, s);
+  const dq = new THREE.Quaternion().setFromEuler(new THREE.Euler(
+    THREE.MathUtils.degToRad(a.rx), THREE.MathUtils.degToRad(a.ry), THREE.MathUtils.degToRad(a.rz), 'XYZ'));
+  q.premultiply(dq);
+  p.x += a.dx / 1000; p.y += a.dy / 1000; p.z += a.dz / 1000;
+  s.multiplyScalar(a.scale);
+  return new THREE.Matrix4().compose(p, q, s).toArray();
+}
+
+function spoilerMountInfo(cfg = S.cfg) {
+  const rear = slotOptionOf('rear_kit', cfg.parts.rear_kit);
+  const ent = mountEntry(rear, 'Spoiler');
+  const raw = (cfg.spoilerAdj && typeof cfg.spoilerAdj === 'object') ? cfg.spoilerAdj : {};
+  const adj = normMountAdj(raw.dx !== undefined ? raw : {}, 1500);
+  const enabled = !!raw.enabled;
+  const missing = ent.source === 'missing' || !ent.matrix;
+  const installable = !!ent.matrix && (!missing || enabled);
+  const matrixArr = installable ? (enabled ? adjustMountMatrix(ent.matrix, adj, 1500) : ent.matrix.slice()) : null;
+  return { base: ent.matrix, source: ent.source, missing, enabled, installable, matrix: matrixArr, adj };
+}
+
+function plateMountsInfo(cfg = S.cfg) {
+  const pl = cfg.plates || {};
+  const rear = slotOptionOf('rear_kit', cfg.parts.rear_kit);
+  const front = slotOptionOf('front_kit', cfg.parts.front_kit);
+  const re = mountEntry(rear, 'License');
+  const fe = frontPlateEntry(front);
+  const red = !!pl.redundant;
+  const mk = (ent, adj) => {
+    const missing = ent.source === 'missing' || !ent.matrix;
+    const ready = !!ent.matrix && (!missing || red);
+    return { base: ent.matrix, source: ent.source, missing, ready,
+             matrix: ready ? (red ? adjustMountMatrix(ent.matrix, adj || {}, 500) : ent.matrix.slice()) : null };
+  };
+  return { redundant: red, front: mk(fe, pl.frontAdj || {}), rear: mk(re, pl.rearAdj || {}) };
+}
+
 function accessoryState(cfg = S.cfg) {
   const m = S.manifest;
   const rear = slotOptionOf('rear_kit', cfg.parts.rear_kit);
   const front = slotOptionOf('front_kit', cfg.parts.front_kit);
-  const rs = (rear && rear.sockets) || {};
   const sp = slotOptionOf('spoiler', cfg.parts.spoiler);
+  const spoiler = spoilerMountInfo(cfg);
+  const plates = plateMountsInfo(cfg);
   return {
-    spoilerMount: !!(rs.Spoiler && rs.Spoiler.matrix),
-    // selected spoiler is an origin-authored wing that needs the rear kit's Spoiler socket
+    spoilerMount: !!spoiler.base,
+    spoilerMissing: spoiler.missing,
+    spoilerSource: spoiler.source,
+    spoilerFixed: spoiler.source === 'fixed',
+    spoilerEnabled: spoiler.enabled,
+    spoilerInstallable: spoiler.installable,
+    spoilerMatrix: spoiler.matrix,
     spoilerNeedsMount: !!(sp && sp.mount && !sp.embedded),
-    rearPlateMount: !!(rs.License && rs.License.matrix),
-    frontPlateMount: !!(front && front.frontPlate && front.frontPlate.matrix),
+    rearPlateMount: !!plates.rear.base,
+    rearPlateSource: plates.rear.source,
+    rearPlateReady: plates.rear.ready,
+    rearPlateMissing: plates.rear.source === 'missing' || !plates.rear.base,
+    frontPlateMount: !!plates.front.base,
+    frontPlateSource: plates.front.source,
+    frontPlateReady: plates.front.ready,
+    frontPlateMissing: plates.front.source === 'missing' || !plates.front.base,
+    plateRedundant: plates.redundant,
+    mounts: plates,
     plates: m.plates || [],
   };
 }
@@ -1390,7 +1526,7 @@ function platesSummary(cfg = S.cfg, acc = accessoryState(cfg)) {
   const def = acc.plates.find((p) => p.id === pc.model) || null;
   const tex = plateTextureById(pc.texture);
   const defTex = def ? plateTextureById(def.defaultTexture) : null;
-  const front = !!(pc.front && acc.frontPlateMount), rear = !!(pc.rear && acc.rearPlateMount);
+  const front = !!(pc.front && acc.frontPlateReady), rear = !!(pc.rear && acc.rearPlateReady);
   return { def, tex, defTex, front, rear, active: !!(def && (front || rear)) };
 }
 
@@ -1403,12 +1539,16 @@ function summarize(cfg = S.cfg) {
     const oid = cfg.parts[slot.id];
     let defId = d.parts[slot.id];
     const curOpt = slot.options.find((o) => o.id === oid);
-    if (slot.id === 'common_spoiler' && !acc.spoilerMount) {
-      // no wing mount on the current rear kit -> universal spoiler is not installed
+    if (slot.id === 'common_spoiler' && !acc.spoilerInstallable) {
+      // missing wing mount with redundancy disabled -> universal spoiler is not installed
+      if (oid !== defId) partsSame = false;
+      if (oid && oid !== '__none__') { parts.push(`${curOpt ? curOpt.label : '通用尾翼'}（未安装：缺安装位）`); changes.push(slot.id); }
       continue;
     }
-    if (slot.id === 'spoiler' && curOpt && curOpt.mount && !acc.spoilerMount) {
-      // origin-authored wing needs the rear kit's Spoiler socket; none -> not installed
+    if (slot.id === 'spoiler' && curOpt && curOpt.mount && !acc.spoilerInstallable) {
+      // origin-authored wing needs the rear kit's Spoiler socket / redundant spoiler mount
+      if (oid !== defId) partsSame = false;
+      if (oid && oid !== '__none__') { parts.push(`${curOpt.label}（未安装：缺安装位）`); changes.push(slot.id); }
       continue;
     }
     if (oid !== defId) partsSame = false;
@@ -1448,6 +1588,25 @@ function summarize(cfg = S.cfg) {
     parts.push(`横向偏移 轮毂 前${fmtSigned(hof)}/后${fmtSigned(hor)} · 刹车 前${fmtSigned(bof)}/后${fmtSigned(bor)} mm`);
     changes.push('offsets');
   }
+  const wmNow = normWheelManual(wh.manual, dw.manual);
+  const wmDef = normWheelManual(dw.manual, dw.manual);
+  const wmChanged = JSON.stringify(wmNow) !== JSON.stringify(wmDef);
+  if (wmChanged) {
+    parts.push(wmNow.enabled
+      ? `轮组冗余手动轮位 前 X${fmtSigned(wmNow.frontX)}/Y${wmNow.frontY}/±Z${wmNow.frontZ} · 后 X${fmtSigned(wmNow.rearX)}/Y${wmNow.rearY}/±Z${wmNow.rearZ} mm`
+      : '轮组冗余模式关闭');
+    changes.push('wheelManual');
+  }
+  const saRaw = (cfg.spoilerAdj && typeof cfg.spoilerAdj === 'object') ? cfg.spoilerAdj : {};
+  const saDefRaw = (d.spoilerAdj && typeof d.spoilerAdj === 'object') ? d.spoilerAdj : {};
+  const saNow = Object.assign({ enabled: typeof saRaw.enabled === 'boolean' ? saRaw.enabled : !!saDefRaw.enabled },
+    normMountAdj(saRaw.dx !== undefined ? saRaw : saDefRaw, 1500));
+  const saDef = Object.assign({ enabled: !!saDefRaw.enabled }, normMountAdj(saDefRaw, 1500));
+  const saChanged = JSON.stringify(saNow) !== JSON.stringify(saDef);
+  if (saChanged) {
+    parts.push(saNow.enabled ? '尾翼冗余安装位（手动调整）' : '尾翼冗余安装位（关闭）');
+    changes.push('spoilerAdj');
+  }
   if ((cfg.paint || '').toLowerCase() !== (d.paint || '').toLowerCase()) { parts.push('自定义车漆'); changes.push('paint'); }
   const gcNow = normGlassColors(cfg), gcDef = normGlassColors(d);
   const glassChanged = GLASS_KEYS.filter((k) => { const a = gcNow[k]; return a && a !== gcDef[k]; });
@@ -1460,6 +1619,11 @@ function summarize(cfg = S.cfg) {
     const pos = [ps.front ? '前' : '', ps.rear ? '后' : ''].filter(Boolean).join('/');
     parts.push(`车牌 ${ps.def.label}${ps.tex ? ' · ' + ps.tex.label : ''}（${pos}）`); changes.push('plates');
   }
+  const plRaw = cfg.plates || {}, plDef = d.plates || {};
+  const pAdjNow = { redundant: !!plRaw.redundant, front: normMountAdj(plRaw.frontAdj || plDef.frontAdj, 500), rear: normMountAdj(plRaw.rearAdj || plDef.rearAdj, 500) };
+  const pAdjDef = { redundant: !!plDef.redundant, front: normMountAdj(plDef.frontAdj, 500), rear: normMountAdj(plDef.rearAdj, 500) };
+  const plateAdjChanged = ps.active && JSON.stringify(pAdjNow) !== JSON.stringify(pAdjDef);
+  if (plateAdjChanged) { parts.push(`车牌冗余调整${pAdjNow.redundant ? '（手动）' : '（关闭）'}`); changes.push('plateAdj'); }
   const platesSame = !ps.active;   // default is "no plates installed"
   const dimsSame = ['front', 'rear'].every((ax) => {
     const a = wh[ax], b = (wh.staggered ? dw[ax] : dw.front);
@@ -1469,7 +1633,8 @@ function summarize(cfg = S.cfg) {
     && (cfg.paint || '').toLowerCase() === (d.paint || '').toLowerCase()
     && wh.hub === dw.hub && wh.tyre === dw.tyre && wh.brake === dw.brake
     && !!wh.staggered === !!dw.staggered && dimsSame && (wh.brakeScale || 1) === 1 && platesSame
-    && !rideChanged && !groundChanged && !offsetsChanged && !glassChanged.length;
+    && !rideChanged && !groundChanged && !offsetsChanged && !glassChanged.length
+    && !wmChanged && !saChanged && !plateAdjChanged;
   return { parts, changes, isStock, text: parts.join('；') || '原厂状态' };
 }
 
@@ -1535,7 +1700,7 @@ function updateMeta(stats) {
   $('#badgeText').textContent = `车漆 ${c.paint.toUpperCase()}`;
   const wh = c.wheels;
   let wheelText = '不可用';
-  if (m.wheels.available) {
+  if (m.wheels.available || normWheelManual(wh.manual, m.defaultConfig.wheels.manual).enabled) {
     wheelText = `前 ${tireSpec(wh.front)}`;
     if (wh.staggered) wheelText += ` · 后 ${tireSpec(wh.rear)}`;
   }
@@ -1566,7 +1731,9 @@ function updateMeta(stats) {
     chips.push(`<span class="strip-chip"><b>车牌</b> ${esc(ps.def.label)}${ps.tex ? ' · ' + esc(ps.tex.label) : ''}（${pos}）</span>`);
   }
   const hub = getHub(c), tyre = getTyre(c);
-  if (m.wheels.available) {
+  const wmStrip = normWheelManual(wh.manual, m.defaultConfig.wheels.manual);
+  if (wmStrip.enabled) chips.push(`<span class="strip-chip"><b>轮位</b> 手动兼容</span>`);
+  if (m.wheels.available || wmStrip.enabled) {
     if (hub) chips.push(`<span class="strip-chip"><b>轮毂</b> ${esc(hub.label.replace('轮毂', '').trim() || hub.label)}</span>`);
     if (tyre) chips.push(`<span class="strip-chip"><b>轮胎</b> ${esc(tyre.label.replace('轮胎', '').trim() || tyre.label)}</span>`);
     const rfNow = Math.round(Number(wh.rideHeightFront) || 0), rrNow = Math.round(Number(wh.rideHeightRear) || 0);
@@ -1680,31 +1847,25 @@ function partsHTML() {
   const slotHTML = slots.length ? slots.map((slot) => {
     const cur = c.parts[slot.id];
     const curOpt = slot.options.find((o) => o.id === cur);
-    if (slot.id === 'common_spoiler' && !acc.spoilerMount) {
-      return `<div class="slot-card">
-        <div class="slot-head"><div class="slot-name">${esc(slot.label)}</div><div class="slot-current">不安装</div></div>
-        <p class="section-note" style="margin-top:4px">当前后包围没有尾翼安装位（Spoiler），通用尾翼不会安装；换回带安装位的后包围即可选择。</p>
-      </div>`;
-    }
     const curLabel = cur === '__none__' ? '不安装' : (curOpt ? curOpt.code : '—');
-    const kitWingLocked = slot.id === 'spoiler' && !acc.spoilerMount;
+    const kitWingLocked = slot.id === 'spoiler' && !acc.spoilerInstallable;
     const chips = slot.options.filter((o) => o.id !== '__none__').map((o) => {
       const acts = cur === o.id;
-      const locked = kitWingLocked && !!o.mount;
+      const locked = slot.id === 'spoiler' && kitWingLocked && !!o.mount;
       const short = o.stock ? '原厂' : o.label.replace(/^套件\s*/, '套件 ');
-      const tip = locked ? '当前后包围没有尾翼安装位（Spoiler），该尾翼不会安装' : `${o.label}${o.tris ? ' · ' + fmtInt(o.tris) + ' 面' : ''}`;
+      const tip = locked ? '当前无法确定尾翼安装位：请先开启尾翼冗余兼容模式' : `${o.label}${o.tris ? ' · ' + fmtInt(o.tris) + ' 面' : ''}`;
       return `<button class="chip ${acts ? 'active' : ''}" data-slot="${esc(slot.id)}" data-opt="${esc(o.id)}"${locked ? ' disabled' : ''} title="${esc(tip)}">${esc(short)}${o.stock ? '<span class="stock-star">★</span>' : ''}</button>`;
     }).join('');
     const noneChip = slot.required ? '' : `<button class="chip none ${cur === '__none__' ? 'active' : ''}" data-slot="${esc(slot.id)}" data-opt="__none__">不安装</button>`;
     let note = '';
     if (slot.id === 'common_spoiler') {
-      note = `<p class="section-note" style="margin-top:6px">按当前后包围的 <code>Spoiler</code> 安装位（位置 / 旋转 / 缩放）挂载，来自 <code>Common/Spoiler</code>。</p>`;
+      note = `<p class="section-note" style="margin-top:6px">按当前后包围的 <code>Spoiler</code> 安装位（位置 / 旋转 / 缩放）挂载，来自 <code>Common/Spoiler</code>；没有安装位或预设值不准时可开启下方冗余兼容模式手动安装/调整。</p>${spoilerAdjHTML(acc)}`;
     } else if (slot.id === 'spoiler') {
       if (slot.options.some((o) => o.embedded || o.id === '__embedded__')) {
         note = `<p class="section-note" style="margin-top:6px">该车原厂尾翼建模在后包围网格里：「原厂」保留自带尾翼；「不安装」会把自带尾翼一并隐藏；换装尾翼按当前后包围的 <code>Spoiler</code> 安装位挂载。</p>`;
       }
       if (kitWingLocked) {
-        note += `<p class="section-note" style="margin-top:4px">当前后包围没有尾翼安装位（Spoiler），加装尾翼不会安装。</p>`;
+        note += `<p class="section-note" style="margin-top:4px">当前无法确定尾翼安装位，加装尾翼不会安装；可开启「通用尾翼」卡片里的冗余兼容模式后再选择。</p>`;
       }
     }
     return `<div class="slot-card">
@@ -1715,9 +1876,9 @@ function partsHTML() {
 
   // license plate card (5 plate models from Common/License; front / rear toggles are independent;
   // each model can also pair with any face texture variant found in Common/License/Textures)
-  const pl = c.plates || {};
+  const pl = ensurePlatesCfg();
   const plateDef = acc.plates.find((p) => p.id === pl.model);
-  const frontOn = !!(pl.front && acc.frontPlateMount), rearOn = !!(pl.rear && acc.rearPlateMount);
+  const frontOn = !!(pl.front && acc.frontPlateReady), rearOn = !!(pl.rear && acc.rearPlateReady);
   const plateBtns = acc.plates.map((p) =>
     `<button class="chip ${pl.model === p.id ? 'active' : ''}" data-plate-model="${esc(p.id)}" title="${esc(p.label)} · ${fmtInt(p.tris || 0)} 面">${esc(p.label)}</button>`).join('');
   const pTextures = plateTextures();
@@ -1731,16 +1892,33 @@ function partsHTML() {
   const plateTexHTML = pTextures.length ? `
         <div class="slot-head" style="margin-top:12px"><div class="slot-name">车牌贴图</div><div class="slot-current">${esc(curPTex ? curPTex.label : (defPTex ? '默认 · ' + defPTex.label : '默认'))}</div></div>
         <div class="chips">${pTexBtns}</div>` : '';
+  const plateHints = [];
+  if (acc.rearPlateMissing) plateHints.push('未检测到后包围 <code>License</code> 安装位：已自动开启车牌冗余兼容模式，可按车尾表面估算位置安装并手动微调。');
+  else if (acc.rearPlateSource === 'fixed') plateHints.push('后车牌预设安装位异常（位于车体内部），已按车尾表面自动校正，后车牌现在可正常显示。');
+  if (acc.frontPlateMissing) plateHints.push('未检测到前车牌安装位：已自动开启车牌冗余兼容模式，可手动定位安装。');
+  else if (acc.frontPlateSource === 'fixed') plateHints.push('前车牌预设安装位异常，已按前包围表面自动校正。');
+  const plateHintHTML = plateHints.length ? `<div class="alert info" style="margin:8px 0 0"><div>${plateHints.join('<br>')}</div></div>` : '';
+  const plateStatus = (acc.rearPlateMissing || acc.frontPlateMissing) ? '含手动兼容'
+    : ((acc.rearPlateSource === 'fixed' || acc.frontPlateSource === 'fixed') ? '已自动校正' : '可安装');
+  const plateSwitchHTML = `<div class="switch-row" style="margin-top:10px;margin-bottom:0" data-toggle>
+          <div><div class="switch-label">车牌冗余兼容模式（手动调整）</div><div class="switch-desc">开启后可手动调整前 / 后车牌的位置、旋转与缩放；没有安装位时也能自行安装。车牌资源本身没有额外缩放参数，车牌偏小时可在这里用「整体缩放」调大。默认关闭，仅在缺失安装位时自动开启。</div></div>
+          <label class="switch"><input type="checkbox" id="plateRedundantToggle" ${pl.redundant ? 'checked' : ''}/><span class="track"></span></label>
+        </div>
+        ${pl.redundant ? `<div class="dims-head" style="margin-top:8px"><div class="dims-title">车牌位置 / 旋转 / 缩放<span>PLATE ADJUST</span></div><button class="link-btn" id="resetPlateAdj">复位调整</button></div>${plateAdjHTML('front')}${plateAdjHTML('rear')}` : ''}`;
+  const frontLabel = frontOn ? '已安装' : (pl.front ? '未安装（需冗余）' : '不安装');
+  const rearLabel = rearOn ? '已安装' : (pl.rear ? '未安装（需冗余）' : '不安装');
   const plateHTML = acc.plates.length ? `<div class="section">
-      <div class="section-head"><div><div class="section-title"><span class="idx">05</span>车牌</div></div><span class="paint-hex">${acc.rearPlateMount || acc.frontPlateMount ? '可安装' : '无安装位'}</span></div>
+      <div class="section-head"><div><div class="section-title"><span class="idx">05</span>车牌</div></div><span class="paint-hex">${plateStatus}</span></div>
       <div class="slot-card">
         <div class="slot-head"><div class="slot-name">车牌样式</div><div class="slot-current">${esc(plateDef ? plateDef.label : '—')}</div></div>
         <div class="chips">${plateBtns}</div>${plateTexHTML}
+        ${plateHintHTML}
         <div class="chips" style="margin-top:8px">
-          <button class="chip ${frontOn ? 'active' : ''}" data-plate-toggle="front" ${acc.frontPlateMount ? '' : 'disabled title="当前前包围没有可用的前车牌位置"'}>前车牌：${frontOn ? '已安装' : '不安装'}</button>
-          <button class="chip ${rearOn ? 'active' : ''}" data-plate-toggle="rear" ${acc.rearPlateMount ? '' : 'disabled title="当前后包围没有 License 安装位"'}>后车牌：${rearOn ? '已安装' : '不安装'}</button>
+          <button class="chip ${frontOn ? 'active' : ''}" data-plate-toggle="front">前车牌：${frontLabel}</button>
+          <button class="chip ${rearOn ? 'active' : ''}" data-plate-toggle="rear">后车牌：${rearLabel}</button>
         </div>
-        <p class="section-note" style="margin-top:8px">前 / 后车牌可独立开关。后车牌挂在当前后包围的 <code>License</code> 安装位（位置 / 旋转 / 缩放）；原始资源没有前车牌安装点，前车牌按当前前包围中轴线的前表面自动定位。每个车牌模型都可切换 <code>Common/License/Textures</code> 下的贴图变体（会同步应用到预览与 Blender 导出）；配件没有安装位时对应开关会自动禁用且不安装。</p>
+        ${plateSwitchHTML}
+        <p class="section-note" style="margin-top:8px">前 / 后车牌可独立开关。后车牌优先使用当前后包围的 <code>License</code> 安装位（位置 / 旋转 / 缩放）；预设缺失或位于车体内部时会按车尾表面自动估算/校正。前车牌按当前前包围中轴线的前表面自动定位。每个车牌模型都可切换 <code>Common/License/Textures</code> 下的贴图变体；没有安装位时对应车牌开关不再禁用，点开后会提示并自动开启冗余兼容模式。</p>
       </div>
     </div>` : '';
 
@@ -1863,18 +2041,67 @@ function dimsCardHTML(scope) {
   </div>`;
 }
 
+function wheelManualRowHTML(label, key, val) {
+  const [lo, hi] = WHEEL_MANUAL_BOUNDS[key];
+  const v = Math.round(Math.max(lo, Math.min(hi, Number.isFinite(Number(val)) ? Number(val) : 0)));
+  const fill = ((v - lo) / (hi - lo)) * 100;
+  return `<div class="slider-row" style="margin-top:6px">
+          <div class="slider-lab">${label}</div>
+          <input class="slider" type="range" data-wm-key="${key}" min="${lo}" max="${hi}" step="5" value="${v}" style="--fill:${fill}%" />
+          <div class="slider-val"><input class="slider-num" type="number" inputmode="numeric" data-wm-num="${key}" min="${lo}" max="${hi}" step="5" value="${v}" aria-label="${label}" /><em>mm</em></div>
+        </div>`;
+}
+
+function wheelManualSummary(wm) {
+  return `前 ${fmtSigned(wm.frontX)}/${wm.frontY}/±${wm.frontZ} · 后 ${fmtSigned(wm.rearX)}/${wm.rearY}/±${wm.rearZ} mm`;
+}
+
+function wheelManualHTML() {
+  const wm = ensureWheelManual();
+  const w = S.manifest.wheels;
+  const missing = !w.available;
+  const en = !!wm.enabled;
+  const hint = missing
+    ? (en ? '未检测到该车轮位 / 根骨架，已自动开启冗余兼容模式：用下面的前 / 后轴轮位手动安装轮组（左右两侧对称布置）。'
+          : '未检测到该车轮位 / 根骨架，轮组未安装：请开启本开关后手动指定前 / 后轴轮位。')
+    : '开启后忽略原厂轮位，改用下方手动指定的前 / 后轴轮心位置（左右两侧对称）；轮位会参与自动贴地姿态计算，从而影响车身高度与俯仰 / 侧倾。默认关闭，仅在车辆缺失轮位数据时自动开启。';
+  return `<div class="section" data-section="wheelManual">
+      <div class="section-head"><div><div class="section-title"><span class="idx">04</span>轮组冗余兼容</div></div><span class="paint-hex">${en ? '已开启' : '关闭'}</span></div>
+      <div class="slot-card">
+        <div class="switch-row" style="margin-bottom:${en ? '8px' : '0'}" data-toggle>
+          <div><div class="switch-label">冗余兼容模式（手动轮位）</div><div class="switch-desc">${hint}</div></div>
+          <label class="switch"><input type="checkbox" id="wheelManualToggle" ${en ? 'checked' : ''}/><span class="track"></span></label>
+        </div>
+        ${en ? `<div class="dims-card" style="margin-top:2px" data-card="wheelManual">
+          <div class="dims-head"><div class="dims-title">前轴轮位<span>FRONT AXLE</span></div><button class="link-btn" id="resetWheelManual">恢复默认轮位</button></div>
+          ${wheelManualRowHTML('前后位置 X', 'frontX', wm.frontX)}
+          ${wheelManualRowHTML('轮心高度 Y', 'frontY', wm.frontY)}
+          ${wheelManualRowHTML('半轮距 ±Z', 'frontZ', wm.frontZ)}
+          <div class="dims-head" style="margin-top:12px"><div class="dims-title">后轴轮位<span>REAR AXLE</span></div><div class="dims-mini" data-out="wmSummary">${esc(wheelManualSummary(wm))}</div></div>
+          ${wheelManualRowHTML('前后位置 X', 'rearX', wm.rearX)}
+          ${wheelManualRowHTML('轮心高度 Y', 'rearY', wm.rearY)}
+          ${wheelManualRowHTML('半轮距 ±Z', 'rearZ', wm.rearZ)}
+          <p class="section-note" style="margin-top:8px">X 正值为车头方向，Y 为轮心高度，±Z 为左右对称的半轮距（左 -Z / 右 +Z，两侧轮组同时放置并共用同一组参数）。修改轮位后会重新计算自动贴地姿态，因此会带动车身高度、俯仰与侧倾变化；轮毂/轮胎规格、避震高度与横向偏移仍然生效。</p>
+        </div>` : ''}
+      </div>
+    </div>`;
+}
+
 function wheelsHTML() {
   const m = S.manifest, c = S.cfg, w = m.wheels;
-  if (!w.available) {
-    return `<div class="alert"><div><b>无法装配轮组</b><br>${esc(m.wheelsMissingReason || '该车目录未包含根骨架（SM_Root_*）或四条轮胎的骨骼位置，因此无法确定轮心。')} 你仍然可以调整外观套件并导出到 Blender（车身、材质、LOD 与动画都可用）。</div></div>
-      <div class="empty-state"><b>轮组配置不可用</b>如果之后补齐了 <code>FullStock/SM_Root_*.gltf</code> 或车轮文件，点击顶部「刷新车库」即可启用。</div>`;
-  }
+  const wm = ensureWheelManual();
+  const wheelMissing = !w.available;
+  const wheelHint = wheelMissing
+    ? (wm.enabled ? '未检测到该车轮位 / 根骨架，已自动开启轮组冗余兼容模式：请在下方手动设置前后轴轮位来安装轮组（左右两侧对称布置）。'
+                  : '未检测到该车轮位 / 根骨架，轮组尚未安装；请开启下方「轮组冗余兼容模式」手动设置轮位。')
+    : (wm.enabled ? '已开启轮组冗余兼容模式：当前使用手动指定的轮位，轮位变化会参与自动贴地计算。' : '');
+  const wheelBanner = wheelHint ? `<div class="alert info"><div><b>${wheelMissing ? '缺少原厂轮位数据' : '轮组冗余兼容已开启'}</b><br>${esc(wheelHint)}</div></div>` : '';
   const hub = getHub(c), tyre = getTyre(c);
   const hubCards = w.hubs.map((o) => `<button class="wheel-opt ${o.id === c.wheels.hub ? 'active' : ''}" data-hub="${esc(o.id)}" title="${esc(o.label)}"><span class="wo-name">${esc(o.label)}</span><span class="wo-meta">${esc(miniDims(o))}</span><span class="wo-dot"></span></button>`).join('');
   const tyreOpts = w.tyres.map((o) => `<option value="${esc(o.id)}" ${o.id === c.wheels.tyre ? 'selected' : ''}>${esc(o.label)}</option>`).join('');
   const brakeSel = w.brakes.length > 1 ? `<div class="field-row" style="margin-top:10px"><div class="field-label">刹车套件</div><select class="select" id="brakeSel">${w.brakes.map((o) => `<option value="${esc(o.id)}" ${o.id === c.wheels.brake ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}</select></div>` : '';
   const wh = c.wheels;
-  return `
+  return `${wheelBanner}
     <div class="section">
       <div class="section-head"><div><div class="section-title"><span class="idx">01</span>轮毂</div></div><span class="paint-hex">${w.hubs.length} 款</span></div>
       <div class="wheel-option-grid">${hubCards}</div>
@@ -1902,7 +2129,8 @@ function wheelsHTML() {
       ${offsetCardHTML()}
       ${rideCardHTML()}
       <div class="alert info" style="margin-top:12px"><div><b>胎圈如何保持贴合：</b>每条轮胎都会按所选轮毂重新贴合——胎圈内缘映射到「轮毂直径的一半」，胎面映射到「由 轮毂 + 2 × 胎宽 × 扁平比 算出的外径」，中间胎壁线性重映射。因此调整轮毂直径、胎宽或扁平比时，轮胎始终套在轮毂上，不会脱圈；前后轮各自独立计算，预览与 Blender 使用同一组参数。</div></div>
-    </div>`;
+    </div>
+    ${wheelManualHTML()}`;
 }
 
 function offsetSummary(hf, hr, bf, br) {
@@ -1968,6 +2196,72 @@ function rideCardHTML() {
           <label class="switch"><input type="checkbox" id="groundToggle" ${gp ? 'checked' : ''}/><span class="track"></span></label>
         </div>
         <p class="section-note" style="margin-top:8px">避震高度以原厂为 0 mm，前后可独立调：负值降低该轴车身、正值升高该轴车身（改变的是轮毂安装位相对车身的竖直位置）。自动贴地开启时车轮始终落地，车身随避震升降/俯仰。</p>
+      </div>`;
+}
+
+/* ---------- redundant / manual mount UI ---------- */
+function adjBounds(scope, key) {
+  if (key === 'scale') return [50, 250];
+  if (key === 'rx' || key === 'ry' || key === 'rz') return [-180, 180];
+  const lim = scope === 'spoiler' ? 1200 : 400;
+  return [-lim, lim];
+}
+
+function adjRowHTML(scope, adj, key, label) {
+  const isPct = key === 'scale';
+  const [lo, hi] = adjBounds(scope, key);
+  const raw = isPct
+    ? (Number.isFinite(Number(adj.scale)) ? Number(adj.scale) * 100 : 100)
+    : (Number.isFinite(Number(adj[key])) ? Number(adj[key]) : 0);
+  const v = Math.round(Math.max(lo, Math.min(hi, raw)));
+  const fill = ((v - lo) / (hi - lo)) * 100;
+  const unit = isPct ? '%' : (key[0] === 'r' ? '°' : 'mm');
+  const step = isPct ? 1 : (key[0] === 'r' ? 1 : (scope === 'spoiler' ? 10 : 5));
+  return `<div class="slider-row" style="margin-top:6px">
+          <div class="slider-lab">${label}</div>
+          <input class="slider" type="range" data-adj-scope="${scope}" data-adj-key="${key}" min="${lo}" max="${hi}" step="${step}" value="${v}" style="--fill:${fill}%" />
+          <div class="slider-val"><input class="slider-num" type="number" inputmode="numeric" data-adj-scope="${scope}" data-adj-num="${key}" min="${lo}" max="${hi}" step="${step}" value="${v}" aria-label="${label}" /><em>${unit}</em></div>
+        </div>`;
+}
+
+function plateAdjHTML(side) {
+  const pl = ensurePlatesCfg();
+  const adj = side === 'front' ? pl.frontAdj : pl.rearAdj;
+  const scope = side === 'front' ? 'plateFront' : 'plateRear';
+  return `<div class="dims-card" style="margin-top:8px">
+        <div class="dims-head"><div class="dims-title">${side === 'front' ? '前车牌手动调整' : '后车牌手动调整'}<span>${side === 'front' ? 'FRONT PLATE' : 'REAR PLATE'}</span></div></div>
+        ${adjRowHTML(scope, adj, 'dx', '前后偏移 X')}
+        ${adjRowHTML(scope, adj, 'dy', '上下偏移 Y')}
+        ${adjRowHTML(scope, adj, 'dz', '左右偏移 Z')}
+        ${adjRowHTML(scope, adj, 'rx', '旋转 X（俯仰）')}
+        ${adjRowHTML(scope, adj, 'ry', '旋转 Y（偏航）')}
+        ${adjRowHTML(scope, adj, 'rz', '旋转 Z（横滚）')}
+        ${adjRowHTML(scope, adj, 'scale', '整体缩放')}
+      </div>`;
+}
+
+function spoilerAdjHTML(acc) {
+  const sa = ensureSpoilerAdj();
+  const note = acc.spoilerMissing
+    ? '未检测到当前后包围的 <code>Spoiler</code> 安装位，已自动开启冗余兼容模式：选择通用尾翼后会按车尾甲板估算位置安装，可在下方手动微调。'
+    : (acc.spoilerFixed
+      ? '检测到预设 <code>Spoiler</code> 安装位异常（过于靠前/埋入车身），已按车尾甲板自动校正；仍可开启冗余兼容手动微调。'
+      : '预设安装位可正常读取。需要修正尾翼姿态或手动安装时，可开启冗余兼容模式。');
+  return `<div class="dims-card" style="margin-top:8px" data-card="spoilerAdj">
+        <div class="switch-row" style="margin-bottom:${sa.enabled ? '8px' : '0'}" data-toggle>
+          <div><div class="switch-label">尾翼冗余兼容模式（手动调整安装位）</div><div class="switch-desc">${note}</div></div>
+          <label class="switch"><input type="checkbox" id="spoilerRedundantToggle" ${sa.enabled ? 'checked' : ''}/><span class="track"></span></label>
+        </div>
+        ${sa.enabled ? `
+        <div class="dims-head"><div class="dims-title">尾翼位置 / 旋转 / 缩放<span>SPOILER MOUNT</span></div><button class="link-btn" id="resetSpoilerAdj">复位调整</button></div>
+        ${adjRowHTML('spoiler', sa, 'dx', '前后偏移 X')}
+        ${adjRowHTML('spoiler', sa, 'dy', '上下偏移 Y')}
+        ${adjRowHTML('spoiler', sa, 'dz', '左右偏移 Z')}
+        ${adjRowHTML('spoiler', sa, 'rx', '旋转 X（俯仰）')}
+        ${adjRowHTML('spoiler', sa, 'ry', '旋转 Y（偏航）')}
+        ${adjRowHTML('spoiler', sa, 'rz', '旋转 Z（横滚）')}
+        ${adjRowHTML('spoiler', sa, 'scale', '整体缩放')}
+        <p class="section-note" style="margin-top:8px">偏移相对当前安装位（预设 Socket 或估算甲板锚点，单位 mm），旋转按世界轴俯仰/偏航/横滚（度），缩放围绕安装原点；调整同时作用于通用尾翼与按后包围安装位挂载的尾翼。</p>` : ''}
       </div>`;
 }
 
@@ -2102,6 +2396,86 @@ function refreshDimsCard(scope) {
   set(`[data-wall="${scope}"]`, `${Math.round(d.width * d.aspect / 100)} mm`);
 }
 
+function adjTarget(scope) {
+  if (scope === 'spoiler') return ensureSpoilerAdj();
+  const p = ensurePlatesCfg();
+  if (scope === 'plateFront') return p.frontAdj;
+  if (scope === 'plateRear') return p.rearAdj;
+  return null;
+}
+
+function applyAdjValue(scope, key, uiVal) {
+  const [lo, hi] = adjBounds(scope, key);
+  const v = Math.round(Math.max(lo, Math.min(hi, Number(uiVal) || 0)));
+  const target = adjTarget(scope);
+  if (!target) return null;
+  target[key] = key === 'scale' ? Math.round((v / 100) * 1000) / 1000 : v;
+  S.presetId = null;
+  return v;
+}
+
+function syncAdjRow(inp, v) {
+  const row = inp.closest('.slider-row'); if (!row) return;
+  row.querySelectorAll('[data-adj-key],[data-adj-num]').forEach((el) => {
+    if (el !== inp) el.value = v;
+    if (el.classList.contains('slider')) {
+      const lo = Number(el.min), hi = Number(el.max);
+      el.style.setProperty('--fill', (((v - lo) / Math.max(1e-6, hi - lo)) * 100) + '%');
+    }
+  });
+}
+
+function onAdjSlider(inp) {
+  const v = applyAdjValue(inp.dataset.adjScope, inp.dataset.adjKey, inp.value);
+  if (v === null) return;
+  syncAdjRow(inp, v);
+  updateMeta();
+  scheduleRebuild();
+}
+
+function onAdjNumber(inp) {
+  const v = applyAdjValue(inp.dataset.adjScope, inp.dataset.adjNum, inp.value);
+  if (v === null) return;
+  syncAdjRow(inp, v);
+  renderPanel(); updateMeta(); rebuildAndUpdate(false);
+}
+
+function applyWmValue(key, uiVal) {
+  const [lo, hi] = WHEEL_MANUAL_BOUNDS[key];
+  const v = Math.round(Math.max(lo, Math.min(hi, Number(uiVal) || 0)));
+  const wm = ensureWheelManual(); if (!wm) return null;
+  wm[key] = v; wm.enabled = true; S.presetId = null;
+  return v;
+}
+
+function syncWmRow(inp, v) {
+  const row = inp.closest('.slider-row'); if (!row) return;
+  row.querySelectorAll('[data-wm-key],[data-wm-num]').forEach((el) => {
+    if (el !== inp) el.value = v;
+    if (el.classList.contains('slider')) {
+      const lo = Number(el.min), hi = Number(el.max);
+      el.style.setProperty('--fill', (((v - lo) / Math.max(1e-6, hi - lo)) * 100) + '%');
+    }
+  });
+  const sum = $('[data-out="wmSummary"]');
+  if (sum) sum.textContent = wheelManualSummary(ensureWheelManual());
+}
+
+function onWmSlider(inp) {
+  const v = applyWmValue(inp.dataset.wmKey, inp.value);
+  if (v === null) return;
+  syncWmRow(inp, v);
+  updateMeta();
+  scheduleRebuild();
+}
+
+function onWmNumber(inp) {
+  const v = applyWmValue(inp.dataset.wmNum, inp.value);
+  if (v === null) return;
+  syncWmRow(inp, v);
+  renderPanel(); updateMeta(); rebuildAndUpdate(false);
+}
+
 function onSliderInput(e) {
   const inp = e.target;
   if (!inp.matches || !inp.matches('input.slider')) return;
@@ -2167,6 +2541,29 @@ function resetDims() {
 async function onPanelClick(e) {
   const t = e.target;
   if (t.closest('#resetGlassColors')) { resetGlassColors(); return; }
+  if (t.closest('#resetSpoilerAdj')) {
+    const sa = ensureSpoilerAdj();
+    Object.assign(sa, normMountAdj({}, 1500));
+    S.presetId = null;
+    renderPanel(); updateMeta(); rebuildAndUpdate(false);
+    return;
+  }
+  if (t.closest('#resetPlateAdj')) {
+    const p = ensurePlatesCfg();
+    p.frontAdj = normMountAdj({}, 500);
+    p.rearAdj = normMountAdj({}, 500);
+    S.presetId = null;
+    renderPanel(); updateMeta(); rebuildAndUpdate(false);
+    return;
+  }
+  if (t.closest('#resetWheelManual')) {
+    const def = normWheelManual(S.manifest.defaultConfig.wheels.manual, S.manifest.defaultConfig.wheels.manual);
+    S.cfg.wheels.manual = Object.assign({}, def, { enabled: S.cfg.wheels.manual.enabled !== false });
+    S.presetId = null;
+    renderPanel(); updateMeta(); rebuildAndUpdate(false);
+    toast('已恢复默认轮位');
+    return;
+  }
   // clicking the text/row of a switch toggles its checkbox (the tiny track is not the only target)
   const tglRow = t.closest('.switch-row[data-toggle]');
   if (tglRow && !t.closest('label.switch')) {
@@ -2178,27 +2575,34 @@ async function onPanelClick(e) {
   if (kitBtn) { applyKit(kitBtn.dataset.kit); return; }
   const pModel = t.closest('[data-plate-model]');
   if (pModel) {
-    if (!S.cfg.plates) S.cfg.plates = { model: null, texture: null, front: false, rear: false };
-    S.cfg.plates.model = pModel.dataset.plateModel;
+    const pl = ensurePlatesCfg();
+    pl.model = pModel.dataset.plateModel;
     S.presetId = null;
     renderPanel(); updateMeta(); rebuildAndUpdate(false);
     return;
   }
   const pTex = t.closest('[data-plate-texture]');
   if (pTex) {
-    if (!S.cfg.plates) S.cfg.plates = { model: null, texture: null, front: false, rear: false };
-    S.cfg.plates.texture = pTex.dataset.plateTexture || null;
+    const pl = ensurePlatesCfg();
+    pl.texture = pTex.dataset.plateTexture || null;
     S.presetId = null;
     renderPanel(); updateMeta(); rebuildAndUpdate(false);
     return;
   }
   const pTog = t.closest('[data-plate-toggle]');
   if (pTog) {
-    if (pTog.disabled) return;
-    if (!S.cfg.plates) S.cfg.plates = { model: null, front: false, rear: false };
-    if (!S.cfg.plates.model) S.cfg.plates.model = (S.manifest.defaultConfig.plates || {}).model || null;
+    const pl = ensurePlatesCfg();
+    if (!pl.model) pl.model = (S.manifest.defaultConfig.plates || {}).model || null;
     const k = pTog.dataset.plateToggle;
-    S.cfg.plates[k] = !S.cfg.plates[k];
+    pl[k] = !pl[k];
+    if (pl[k]) {
+      const acc = accessoryState(S.cfg);
+      const missing = k === 'front' ? acc.frontPlateMissing : acc.rearPlateMissing;
+      if (missing && !pl.redundant) {
+        pl.redundant = true;
+        toast(`未检测到${k === 'front' ? '前' : '后'}车牌安装位，已自动开启车牌冗余兼容模式，可手动微调位置`);
+      }
+    }
     S.presetId = null;
     renderPanel(); updateMeta(); rebuildAndUpdate(false);
     return;
@@ -2208,6 +2612,14 @@ async function onPanelClick(e) {
   const chip = t.closest('.chip[data-slot]');
   if (chip) {
     S.cfg.parts[chip.dataset.slot] = chip.dataset.opt;
+    if (chip.dataset.slot === 'common_spoiler' && chip.dataset.opt !== '__none__') {
+      const acc = accessoryState(S.cfg);
+      const sa = ensureSpoilerAdj();
+      if (acc.spoilerMissing && !sa.enabled) {
+        sa.enabled = true;
+        toast('当前后包围没有 Spoiler 安装位，已自动开启尾翼冗余兼容模式，可手动调整安装位置');
+      }
+    }
     S.presetId = null;
     renderPanel();
     updateMeta();
@@ -2267,6 +2679,38 @@ function applyTypedNumber(inp) {
 
 function onPanelChange(e) {
   const t = e.target;
+  if (t.dataset && t.dataset.adjNum) { onAdjNumber(t); return; }
+  if (t.dataset && t.dataset.wmNum) { onWmNumber(t); return; }
+  if (t.id === 'spoilerRedundantToggle') {
+    const sa = ensureSpoilerAdj();
+    sa.enabled = !!t.checked;
+    S.presetId = null;
+    renderPanel(); updateMeta(); rebuildAndUpdate(false);
+    return;
+  }
+  if (t.id === 'plateRedundantToggle') {
+    const p = ensurePlatesCfg();
+    p.redundant = !!t.checked;
+    if (!p.redundant) {
+      const acc = accessoryState(S.cfg);
+      if ((p.front && !acc.frontPlateReady) || (p.rear && !acc.rearPlateReady)) {
+        toast('已关闭车牌冗余兼容：缺少安装位的车牌不会显示或导出');
+      }
+    }
+    S.presetId = null;
+    renderPanel(); updateMeta(); rebuildAndUpdate(false);
+    return;
+  }
+  if (t.id === 'wheelManualToggle') {
+    const wm = ensureWheelManual();
+    wm.enabled = !!t.checked;
+    if (wm.enabled && !S.manifest.wheels.available) {
+      toast('已开启轮组冗余兼容模式：可在下方手动设置前后轴轮位');
+    }
+    S.presetId = null;
+    renderPanel(); updateMeta(); rebuildAndUpdate(false);
+    return;
+  }
   if (t.matches && t.matches('input.slider-num[data-num-key]')) { applyTypedNumber(t); return; }
   if (t.id === 'tyreSel') {
     S.cfg.wheels.tyre = t.value; S.presetId = null; renderPanel(); updateMeta(); rebuildAndUpdate(false); return;
@@ -2294,6 +2738,8 @@ function onPanelChange(e) {
 
 function onPanelInput(e) {
   const t = e.target;
+  if (t.dataset && t.dataset.adjKey) { onAdjSlider(t); return; }
+  if (t.dataset && t.dataset.wmKey) { onWmSlider(t); return; }
   if (t.classList && t.classList.contains('glass-picker')) { setGlassColorLive(t.dataset.glass, t.value); return; }
   if (t.id === 'paintPicker') { setPaintLive(t.value); return; }
   if (t.id === 'presetName') { S.presetName = t.value; return; }
@@ -2335,7 +2781,8 @@ async function loadPreset(id) {
   }
   if (pc.paint && /^#[0-9a-fA-F]{6}$/.test(pc.paint)) S.cfg.paint = pc.paint.toLowerCase();
   S.cfg.glassColors = normGlassColors(pc.glassColors ? { glassColors: pc.glassColors } : {});
-  S.cfg.plates = clone(S.manifest.defaultConfig.plates || { model: null, front: false, rear: false });
+  const _plDef = clone(S.manifest.defaultConfig.plates || { model: null, texture: null, front: false, rear: false, redundant: false });
+  S.cfg.plates = _plDef;
   if (pc.plates && typeof pc.plates === 'object') {
     const lids = (S.manifest.plates || []).map((p) => p.id);
     if (lids.includes(pc.plates.model)) S.cfg.plates.model = pc.plates.model;
@@ -2343,7 +2790,14 @@ async function loadPreset(id) {
     S.cfg.plates.texture = tids.includes(pc.plates.texture) ? pc.plates.texture : null;
     S.cfg.plates.front = !!pc.plates.front;
     S.cfg.plates.rear = !!pc.plates.rear;
+    S.cfg.plates.redundant = typeof pc.plates.redundant === 'boolean' ? pc.plates.redundant : !!_plDef.redundant;
+    S.cfg.plates.frontAdj = normMountAdj(pc.plates.frontAdj || _plDef.frontAdj, 500);
+    S.cfg.plates.rearAdj = normMountAdj(pc.plates.rearAdj || _plDef.rearAdj, 500);
   }
+  const _saDef = normMountAdj(S.manifest.defaultConfig.spoilerAdj || {}, 1500);
+  const _saSaved = pc.spoilerAdj && typeof pc.spoilerAdj === 'object' ? pc.spoilerAdj : {};
+  S.cfg.spoilerAdj = Object.assign({ enabled: typeof _saSaved.enabled === 'boolean' ? _saSaved.enabled : !!S.manifest.defaultConfig.spoilerAdj.enabled },
+    normMountAdj(_saSaved.dx !== undefined ? _saSaved : _saDef, 1500));
   const pw = pc.wheels || {};
   const w = S.manifest.wheels;
   if (w.hubs.some((o) => o.id === pw.hub)) S.cfg.wheels.hub = pw.hub;
@@ -2359,6 +2813,7 @@ async function loadPreset(id) {
   S.cfg.wheels.rideHeightRear = numRide(pw.rideHeightRear, legacyRide === null ? 0 : legacyRide);
   S.cfg.wheels.groundPlace = pw.groundPlace !== false;
   for (const k of OFFSET_KEYS) S.cfg.wheels[k] = offsetVal(pw[k]);
+  S.cfg.wheels.manual = normWheelManual(pw.manual, (S.manifest.defaultConfig.wheels || {}).manual || {});
   S.presetId = p.id; S.presetName = p.name;
   S.viewer.setPaint(S.cfg.paint);
   showManifestState();
