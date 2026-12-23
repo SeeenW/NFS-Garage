@@ -161,6 +161,12 @@ def _texture_variants(base):
     return out
 
 
+def _is_aux_decal_mask(rel):
+    """TEX_Glass_ForDecal_Mask: livery/decal-projection helper, never the glass frame/opacity mask."""
+    base = os.path.splitext(os.path.basename(str(rel or "")))[0].lower()
+    return ("fordecal" in base) or ("for_decal" in base)
+
+
 class TextureIndex:
     """Index of loose texture files, preferring the material's own folders."""
 
@@ -242,7 +248,7 @@ class TextureIndex:
             score += 1.5
         return score
 
-    def find(self, name, hints=None):
+    def find(self, name, hints=None, allow_aux_decal=False):
         if not name:
             return None
         raw = str(name).strip().strip('"')
@@ -255,8 +261,24 @@ class TextureIndex:
         for cand in _texture_variants(base):
             hits = self.by_stem.get(cand)
             if hits:
-                return sorted(hits, key=lambda r: self._score(r, hints))[0]
+                if not allow_aux_decal:
+                    hits = [h for h in hits if not _is_aux_decal_mask(h)]
+                if hits:
+                    return sorted(hits, key=lambda r: self._score(r, hints))[0]
         return None
+
+    def find_glass_decal_mask(self, hints=None):
+        """Find the auxiliary TEX_Glass_ForDecal_Mask (AddDecal / livery projection only)."""
+        hints = hints or []
+        hits = []
+        for stem, rels in self.by_stem.items():
+            if "glass" in stem and _is_aux_decal_mask(stem + ".png"):
+                hits.extend(rels)
+        if not hits:
+            return None
+        ranked = sorted(hits, key=lambda r: self._score(r, hints))
+        # only accept a mask belonging to this car / its material dirs / Common
+        return ranked[0] if self._score(ranked[0], hints) < 0 else None
 
 
 # ---------------------------------------------------------------------------
@@ -476,6 +498,31 @@ def resolve_material(name, index, mat_path, props_path, car_id):
         }
         spec["glassParams"] = gp
         ws_ = index.workspace if index is not None else None
+        if mask_tex and _is_aux_decal_mask(mask_tex):
+            # Never feed the decal-projection helper mask into the glass tint/alpha bake.
+            alt = None
+            if index is not None:
+                try:
+                    alt = index.find("TEX_Glass_Mask", hints)
+                except Exception:
+                    alt = None
+            mask_tex = alt if (alt and not _is_aux_decal_mask(alt)) else None
+        # TEX_Glass_ForDecal_Mask: standalone grayscale mask used only when the in-game
+        # livery/decal projection (StaticSwitch AddDecal) paints decals onto glass.  It is not
+        # referenced by MAT_Glass props and is NOT part of the Frame/Line/Back/Front opacity map;
+        # keep it as auxiliary metadata so future preview/export features can recognize it and
+        # never confuse it with the main TEX_Glass_Mask.
+        decal_mask = None
+        if index is not None:
+            try:
+                decal_mask = index.find_glass_decal_mask(hints)
+            except Exception:
+                decal_mask = None
+        if decal_mask:
+            spec["glassDecalMaskPath"] = decal_mask
+            if ws_:
+                spec["glassDecalMask"] = _tex_ref(ws_, decal_mask)
+            spec["glassDecalMaskRole"] = "decal_projection_mask"
         if mask_tex and ws_:
             maps["glassTint"] = _derived_ref(ws_, mask_tex, "glassTint", size=1024, params=gp)
             maps["glassAlpha"] = _derived_ref(ws_, mask_tex, "glassAlpha", size=512, params=gp)
@@ -749,10 +796,40 @@ def _srgb_byte(x):
     return int(round(clamp(e) * 255))
 
 
-def derive_glass(workspace, cache_dir, mask_rel, params, maxsize=1024):
+_GLASS_HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def _hex_linear(h):
+    """sRGB hex colour -> linear RGB triplet (same space as MAT_Glass color parameters)."""
+    h = str(h).strip().lstrip("#")
+    out = []
+    for i in (0, 2, 4):
+        c = int(h[i:i + 2], 16) / 255.0
+        out.append(c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4)
+    return out
+
+
+def normalize_glass_colors(colors):
+    """Validate per-region glass colour overrides -> {front, rear, window} of lowercase hex / None."""
+    src = colors if isinstance(colors, dict) else {}
+    out = {}
+    for k in ("front", "rear", "window"):
+        v = src.get(k)
+        out[k] = v.strip().lower() if isinstance(v, str) and _GLASS_HEX_RE.match(v.strip()) else None
+    return out
+
+
+def derive_glass(workspace, cache_dir, mask_rel, params, maxsize=1024, colors=None):
     """Bake glass tint (sRGB PNG) and opacity (grey PNG) from TEX_Glass_Mask channels + material params.
 
-    Channel semantics (UV1, second UV set): R=Frame, G=Line, B=Back, none=Front clear glass.
+    Channel semantics (UV1, second UV set):
+      R = whole-car glass / window frame, G = front lamp glass, B = rear lamp glass,
+      no mask = clear front glass (FrontColor2).
+    ``colors`` optionally overrides the baked tint *per mask region*:
+      front  -> only texels with G weight
+      rear   -> only texels with B weight
+      window -> all remaining glass texels (R channel + unmasked clear glass)
+    Opacity is never changed by colour overrides (alpha stays the original bake).
     Overlap is normalised; partial values blend linearly between the channel definitions.
     """
     mask_rel = (mask_rel or "").replace("\\", "/")
@@ -761,8 +838,12 @@ def derive_glass(workspace, cache_dir, mask_rel, params, maxsize=1024):
         mt = int(os.path.getmtime(src))
     except OSError:
         mt = 0
+    col_hex = normalize_glass_colors(colors)
+    col_lin = {k: (_hex_linear(v) if v else None) for k, v in col_hex.items()}
+    any_col = any(col_lin.values())
     raw = json.dumps(params or {}, sort_keys=True, separators=(",", ":"))
-    key = hashlib.sha1(("glass2|%s|%d|%s|%d" % (mask_rel, mt, raw, maxsize)).encode("utf-8")).hexdigest()[:20]
+    raw_c = json.dumps(col_hex if any_col else {}, sort_keys=True, separators=(",", ":"))
+    key = hashlib.sha1(("glass3|%s|%d|%s|%d|%s" % (mask_rel, mt, raw, maxsize, raw_c)).encode("utf-8")).hexdigest()[:20]
     os.makedirs(cache_dir, exist_ok=True)
     tp = os.path.join(cache_dir, key + "_tint.png")
     ap = os.path.join(cache_dir, key + "_alpha.png")
@@ -790,6 +871,7 @@ def derive_glass(workspace, cache_dir, mask_rel, params, maxsize=1024):
             lo = clamp(float(p.get("lineOpacity", 0.5)))
             bo = clamp(float(p.get("backOpacity", 0.7)))
             co = clamp(float(p.get("clearOpacity", 0.30)))
+            cf, cr_, cw = col_lin.get("front"), col_lin.get("rear"), col_lin.get("window")
             for y in range(h):
                 for x in range(w):
                     r, g, b = px[x, y]
@@ -803,6 +885,22 @@ def derive_glass(workspace, cache_dir, mask_rel, params, maxsize=1024):
                     cg = wr * fc[1] + wg * lc[1] + wb * bc[1] + wc * cc[1]
                     cb = wr * fc[2] + wg * lc[2] + wb * bc[2] + wc * cc[2]
                     al = wr * fo + wg * lo + wb * bo + wc * co
+                    if any_col:
+                        # Region weights from the mask channels (independent of the Frame/Line/Back
+                        # bake above): G = front lamp glass, B = rear lamp glass, rest = windows.
+                        gf, gb = g / 255.0, b / 255.0
+                        s2 = gf + gb
+                        if s2 > 1.0:
+                            gf, gb = gf / s2, gb / s2
+                        gw = 1.0 - gf - gb
+                        w_front = gf if cf else 0.0
+                        w_rear = gb if cr_ else 0.0
+                        w_win = gw if cw else 0.0
+                        w_base = 1.0 - w_front - w_rear - w_win
+                        nr = cr * w_base + (cf[0] * w_front if cf else 0.0) + (cr_[0] * w_rear if cr_ else 0.0) + (cw[0] * w_win if cw else 0.0)
+                        ng = cg * w_base + (cf[1] * w_front if cf else 0.0) + (cr_[1] * w_rear if cr_ else 0.0) + (cw[1] * w_win if cw else 0.0)
+                        nb = cb * w_base + (cf[2] * w_front if cf else 0.0) + (cr_[2] * w_rear if cr_ else 0.0) + (cw[2] * w_win if cw else 0.0)
+                        cr, cg, cb = nr, ng, nb
                     tpx[x, y] = (_srgb_byte(cr), _srgb_byte(cg), _srgb_byte(cb))
                     gv = int(round(clamp(al) * 255))
                     apx[x, y] = (gv, gv, gv)

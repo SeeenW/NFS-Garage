@@ -341,12 +341,23 @@ def build_material(name, spec):
     if kind == "glass":
         # Tint/opacity are baked by the server from TEX_Glass_Mask channels (UV1) +
         # MAT_Glass props (Frame / Line / Back / Front colors and opacities).
+        # Custom glass colours are baked *per mask channel* into glassTint (G = front lamp glass,
+        # B = rear lamp glass, R + clear = windows/frames) with the glassAlpha map untouched, so
+        # the tint texture is always used; a flat colour is only a fallback if no bake exists.
         # Glass textures sample the second UV set (UVMap.001) — spec.uv maps them to channel 1.
-        tint = tex_node("glassTint", label="Glass tint (UV1)")
+        custom_hex = spec.get("glassColor")
         ga = tex_node("glassAlpha", non_color=True, label="Glass opacity (UV1)")
         c = spec.get("baseColor", [0.109, 0.141, 0.162])
+        tint = tex_node("glassTint", label="Glass tint (UV1)")
         if tint:
             links.new(tint.outputs["Color"], b.inputs["Base Color"])
+            if custom_hex:
+                mat["glass_custom_color"] = str(custom_hex)
+        elif custom_hex:
+            lin = hex_to_linear(custom_hex)
+            set_in(b, "Base Color", (float(lin[0]), float(lin[1]), float(lin[2]), 1.0))
+            mat["glass_custom_color"] = str(custom_hex)
+            c = [float(lin[0]), float(lin[1]), float(lin[2])]
         else:
             set_in(b, "Base Color", (c[0], c[1], c[2], 1.0))
         if ga:
@@ -564,7 +575,8 @@ def prune_wing_components(me, rule):
     bm.free()
 
 
-def import_gltf_meshes(path, plan_materials, extra_matrix=None, bind_bone=None, prune_wing=None):
+def import_gltf_meshes(path, plan_materials, extra_matrix=None, bind_bone=None, prune_wing=None,
+                      glass_cat=None, mat_map=None):
     """Import a part glTF, bake world transforms into clean, armature-free mesh objects.
 
     ``extra_matrix`` (Blender-space, see gltf_mount_matrix) is applied on top of the node
@@ -572,6 +584,9 @@ def import_gltf_meshes(path, plan_materials, extra_matrix=None, bind_bone=None, 
     ``bind_bone`` replaces the skin weights with 100% weight on that CAR_Rig bone (rigid mount).
     ``prune_wing`` drops shells baked inside the rear kit mesh that belong to the stock wing
     (Zonda Cinque) when the spoiler slot hides / replaces it.
+    Glass materials automatically switch to the ``<mat>__custom`` variant when the plan carries
+    one (mask-channel baked tint), and ``mat_map`` remaps material names for accessory variants
+    such as license plates with a selected ``<mat>__pt`` face texture.
     """
     global _import_counter
     before = set(bpy.data.objects)
@@ -613,7 +628,15 @@ def import_gltf_meshes(path, plan_materials, extra_matrix=None, bind_bone=None, 
             layer.name = "UVMap" if li == 0 else "UVMap.%03d" % li
         # replace material slots IN PLACE to preserve polygon material_index values
         for i, mn in enumerate(mat_names):
-            newmat = get_material(mn, plan_materials)
+            base_mn = re.sub(r"\.\d{3}$", "", mn or "")
+            if mat_map and base_mn in mat_map:
+                base_mn = mat_map[base_mn]
+            newmat = None
+            vkey = "%s__custom" % base_mn
+            if (plan_materials.get(vkey) or {}).get("glassColors"):
+                newmat = get_material(vkey, plan_materials)
+            if newmat is None:
+                newmat = get_material(base_mn or mn, plan_materials)
             if i < len(me.materials):
                 me.materials[i] = newmat
             else:
@@ -949,7 +972,8 @@ def build(plan, blend_path):
             pmm = gltf_mount_matrix(pm["matrix"]) if pm.get("matrix") else None
             pbind = pm.get("bone") if pm.get("type") == "bone" else None
             pw = p.get("pruneWing") if isinstance(p.get("pruneWing"), dict) else None
-            imported = import_gltf_meshes(str(path), materials, extra_matrix=pmm, bind_bone=pbind, prune_wing=pw)
+            imported = import_gltf_meshes(str(path), materials, extra_matrix=pmm, bind_bone=pbind,
+                                          prune_wing=pw, glass_cat=p.get("glassCat"))
         except Exception as e:
             print("[garage] failed to import", p["id"], e, flush=True)
             traceback.print_exc()
@@ -983,7 +1007,8 @@ def build(plan, blend_path):
             continue
         try:
             amm = gltf_mount_matrix(a["matrix"]) if a.get("matrix") else None
-            imported = import_gltf_meshes(str(apath), materials, extra_matrix=amm)
+            imported = import_gltf_meshes(str(apath), materials, extra_matrix=amm,
+                                          mat_map=a.get("materialMap"))
         except Exception as e:
             print("[garage] accessory import failed", a.get("id"), e, flush=True)
             traceback.print_exc()

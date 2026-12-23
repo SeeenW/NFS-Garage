@@ -5,3 +5,6 @@ exports/
 configs/
 .DS_Store
 Thumbs.db
+build/
+dist/
+*.spec

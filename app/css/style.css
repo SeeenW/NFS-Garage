@@ -222,6 +222,12 @@ a { color: inherit; }
 .swatch:hover { transform: scale(1.1); }
 .swatch.active { border-color: #fff; box-shadow: 0 0 0 3px rgba(255, 91, 31, 0.55); }
 .paint-hex { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-left: auto; }
+.glass-card { display: flex; flex-direction: column; gap: 9px; }
+.glass-row { display: flex; align-items: center; gap: 10px; }
+.glass-info { min-width: 0; }
+.glass-row .switch-label { margin-bottom: 2px; }
+.glass-row .switch-desc { margin: 0; }
+#resetGlassColors:disabled { opacity: 0.35; cursor: not-allowed; text-decoration: none; }
 
 .slot-card { background: var(--panel-2); border: 1px solid var(--line); border-radius: 13px; padding: 12px 12px 12px; margin-bottom: 9px; transition: border-color 0.15s; }
 .slot-card:hover { border-color: var(--line-strong); }

@@ -37,7 +37,8 @@ NFS_M/
 ## 核心功能
 
 - **实时 3D 预览**：读取 `.props.txt` 材质参数与多套 UV，支持 ARM（AO / 粗糙度 / 金属度）、自发光遮罩、玻璃分区着色与透明度、碳纤维和车漆。
-- **外观改装**：车身 / 宽体、前包围、后包围、引擎盖、尾翼、内饰等套件切换；车漆取色；通用尾翼（按后包围 `Spoiler` 安装位）；前 / 后车牌独立安装。
+- **外观改装**：车身 / 宽体、前包围、后包围、引擎盖、尾翼、内饰等套件切换；车漆取色；通用尾翼（按后包围 `Spoiler` 安装位）；前 / 后车牌独立安装，并可为车牌模型切换 `Common/License/Textures` 下的贴图变体。
+- **玻璃颜色**：按 `TEX_Glass_Mask` 通道分区域着色——车头玻璃只作用于 G 通道（车头灯罩玻璃），车尾玻璃只作用于 B 通道（车尾灯罩玻璃），车窗 / 全车玻璃作用于 R 通道与未遮罩玻璃区域（前后挡风、侧窗、玻璃边框等），互不影响；改色只替换对应遮罩区域的着色，保留原透明度贴图，「恢复默认」还原原厂着色。`TEX_Glass_ForDecal_Mask` 属于贴花投影的辅助遮罩，会被单独识别记录，不会误当作玻璃着色/透明度遮罩。
 - **轮毂与轮胎**：原厂 / 套件 / 通用轮毂、轮胎、刹车；真实规格调节（轮毂直径 15–26″、胎宽 205–395 mm、扁平比 15–65%，前后可独立）；胎圈自动重映射保持贴合；刹车缩放；宽体套件自动跟随轮距；轮毂与刹车独立横向偏移；前 / 后独立避震高度与自动落地姿态。
 - **动画预览与修正**：播放车辆自带 PSA 动画；逐动画翻转 / 对调旋转轴并即时预览，修正结果会保存并带入 Blender 导出。
 - **配装存档**：按车辆保存 / 载入配装，支持导出 / 导入 JSON。
@@ -45,16 +46,29 @@ NFS_M/
 
 ## 快速开始
 
+### 方式一：下载开箱即用版（Windows，推荐）
+
+在 Releases 中下载 `NFS_Garage-v*-win64-portable.zip`，解压后直接双击 `NFS Garage.exe`：
+
+- **不需要安装 Python 或任何依赖**，Pillow / 页面资源 / 导入脚本已打包进程序。
+- **首次启动会弹窗询问资源目录**（选择包含 `Common` 文件夹与各车辆文件夹的资源根目录），选择后自动保存到程序同目录的 `workspace.txt`，下次启动不再询问。
+- 启动后自动打开浏览器；关闭命令行窗口（或按 `Ctrl+C`）即可停止服务。
+- 需要重新选择资源目录时：删除同目录的 `workspace.txt` 后重启，或运行 `"NFS Garage.exe" --pick-workspace`。
+- 导出 Blender 工程仍需本机安装 Blender 4.2+（推荐 5.0），预览与配装不依赖 Blender。
+
+### 方式二：从源码运行
+
 环境：Python 3.10+（`pip install -r requirements.txt`）、Blender 4.2+（推荐 5.0）、Chrome / Edge。前端依赖已内置于 `app/vendor`，可离线使用。
 
 - Windows：双击 `启动 NFS Garage.bat`（或 `Start_NFS_Garage.bat`）。
 - 命令行：`python server.py`，浏览器打开 `http://127.0.0.1:47800/`。
+- 重新打包 Windows 便携版：`pip install pyinstaller` 后运行 `build_release.bat`，产物在 `dist/NFS Garage.exe`。
 
 资源目录设置（优先级从高到低）：
 
 1. 命令行：`python server.py --workspace "D:\path\to\NFS_M"`
 2. 环境变量：`NFS_WORKSPACE`
-3. 工具目录下的 `workspace.txt`（默认 `..`，即上一级目录）
+3. 工具目录下的 `workspace.txt`（源码默认 `..`；便携版首次启动时弹窗选择并写入）
 4. 默认：`NFS_Garage` 的上一级目录
 
 Blender 不在默认安装位置时，可加 `--blender "C:\...\blender.exe"` 或设置环境变量 `NFS_BLENDER`。整个 `NFS_Garage` 文件夹可直接复制分发：配装、导出与缓存都在工具目录内，不依赖固定绝对路径。
@@ -68,7 +82,8 @@ NFS_Garage/
 ├─ materials.py            材质参数解析与贴图转换 / 烘焙
 ├─ blender/import_car.py   Blender 导入脚本（材质、轮组、LOD、动画）
 ├─ app/                    前端页面与内置 Three.js
-├─ workspace.txt           资源目录配置（默认 ..）
+├─ workspace.txt           资源目录配置（默认 ..；便携版首次启动生成）
+├─ build_release.bat       一键打包 Windows 开箱即用版（PyInstaller）
 └─ requirements.txt
 ```
 

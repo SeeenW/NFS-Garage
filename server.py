@@ -28,14 +28,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import scanner
-from materials import convert_texture, convert_derived, derive_glass, ensure_carbon_texture, CARBON_SRC
+from materials import (convert_texture, convert_derived, derive_glass, ensure_carbon_texture, CARBON_SRC,
+                       normalize_glass_colors)
 from scanner import derive_outer
 
-PROGRAM_DIR = Path(__file__).resolve().parent
+# When packaged as a PyInstaller executable, bundled read-only assets live in sys._MEIPASS
+# while workspace.txt / configs / exports / cache stay next to the .exe so the folder is portable.
+FROZEN = bool(getattr(sys, "frozen", False))
+PROGRAM_DIR = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
+BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", str(PROGRAM_DIR))) if FROZEN else PROGRAM_DIR
 DEFAULT_WORKSPACE = PROGRAM_DIR.parent
 WORKSPACE = DEFAULT_WORKSPACE
 PREFERRED_BLENDER = None
-APP_DIR = PROGRAM_DIR / "app"
+APP_DIR = (BUNDLE_DIR / "app") if (BUNDLE_DIR / "app").is_dir() else (PROGRAM_DIR / "app")
+BLENDER_SCRIPT = (BUNDLE_DIR / "blender" / "import_car.py")
+if not BLENDER_SCRIPT.is_file():
+    BLENDER_SCRIPT = PROGRAM_DIR / "blender" / "import_car.py"
 CONFIG_DIR = PROGRAM_DIR / "configs"
 EXPORT_DIR = PROGRAM_DIR / "exports"
 CACHE_DIR = PROGRAM_DIR / "cache"
@@ -56,30 +64,147 @@ SLOT_DEFAULT_LABELS = scanner.SLOT_LABELS
 SIDE_BLENDER = None
 
 
+def _workspace_file():
+    return PROGRAM_DIR / "workspace.txt"
+
+
+def _resolve_rel(raw):
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    p = Path(os.path.expandvars(raw)).expanduser()
+    if not p.is_absolute():
+        p = PROGRAM_DIR / p
+    return p.resolve()
+
+
+def _read_saved_workspace():
+    wf = _workspace_file()
+    if not wf.is_file():
+        return None, None
+    try:
+        for line in wf.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                return _resolve_rel(line), line
+    except OSError:
+        pass
+    return None, None
+
+
+def save_workspace_choice(path):
+    wf = _workspace_file()
+    try:
+        txt = ("# NFS Garage 资源目录（首次启动时选择；可改为相对本程序的路径，也可用 --workspace / NFS_WORKSPACE 覆盖）\n"
+               + str(Path(path).resolve()) + "\n")
+        tmp = wf.with_suffix(".tmp")
+        tmp.write_text(txt, encoding="utf-8")
+        os.replace(tmp, wf)
+        return True
+    except OSError:
+        return False
+
+
+def _workspace_looks_right(p):
+    try:
+        p = Path(p)
+        if not p.is_dir():
+            return False
+        if (p / "Common").is_dir():
+            return True
+        return bool(scanner.discover_cars(p))
+    except Exception:
+        return False
+
+
 def resolve_workspace(cli_value=None):
     """Resolve the resource workspace directory (portable, no hard-coded absolute paths).
 
-    Priority: --workspace CLI > NFS_WORKSPACE env > workspace.txt next to server.py > parent dir.
-    Relative paths (CLI / env / file) are resolved against the NFS_Garage program directory.
+    Priority: --workspace CLI > NFS_WORKSPACE env > workspace.txt next to server.py/exe > parent dir.
+    Relative paths (CLI / env / file) are resolved against the program directory.
     """
     raw = (cli_value or "").strip() or (os.environ.get("NFS_WORKSPACE") or "").strip()
-    if not raw:
-        wf = PROGRAM_DIR / "workspace.txt"
-        if wf.is_file():
+    if raw:
+        return _resolve_rel(raw)
+    p, _raw = _read_saved_workspace()
+    if p is not None:
+        return p
+    return DEFAULT_WORKSPACE.resolve()
+
+
+def _prompt_workspace_gui(reason, initial=None):
+    try:
+        import tkinter as tk
+        from tkinter import filedialog, messagebox
+    except Exception:
+        return None
+    try:
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        if reason:
+            messagebox.showinfo("NFS Garage", reason, parent=root)
+        start = None
+        if initial:
             try:
-                for line in wf.read_text(encoding="utf-8").splitlines():
-                    line = line.strip()
-                    if line and not line.startswith("#"):
-                        raw = line
-                        break
+                if Path(initial).is_dir():
+                    start = str(Path(initial))
             except OSError:
                 pass
-    if raw:
-        p = Path(os.path.expandvars(raw)).expanduser()
-        if not p.is_absolute():
-            p = PROGRAM_DIR / p
-        return p.resolve()
-    return DEFAULT_WORKSPACE.resolve()
+        if not start:
+            cand = PROGRAM_DIR.parent
+            start = str(cand if cand.is_dir() else Path.home())
+        while True:
+            d = filedialog.askdirectory(parent=root, mustexist=True, initialdir=start,
+                                        title="选择 NFS 资源目录（包含 Common 与各车辆文件夹）")
+            if not d:
+                root.destroy()
+                return False  # user cancelled the folder dialog
+            d = Path(d).resolve()
+            if _workspace_looks_right(d):
+                root.destroy()
+                return d
+            if messagebox.askyesno("NFS Garage",
+                                   "所选目录下没有找到 Common 文件夹或车辆资源：\n%s\n\n仍要使用这个目录吗？" % d,
+                                   parent=root):
+                root.destroy()
+                return d
+            start = str(d)
+    except Exception:
+        return None
+
+
+def _prompt_workspace_console(initial=None):
+    print("\n[首次启动] 需要指定 NFS 资源目录（包含 Common 与各车辆文件夹）。")
+    print("也可以直接回车使用默认目录：", initial or DEFAULT_WORKSPACE)
+    try:
+        raw = input("资源目录路径: ").strip().strip('"')
+    except (EOFError, KeyboardInterrupt):
+        return None
+    if not raw:
+        return Path(initial or DEFAULT_WORKSPACE)
+    return _resolve_rel(raw)
+
+
+def choose_workspace(initial=None, reason=None, allow_gui=True):
+    """Ask the user for the resource folder and persist it to workspace.txt."""
+    d = None
+    if allow_gui and os.name == "nt":
+        d = _prompt_workspace_gui(reason, initial)
+        if d is False:
+            return None  # cancelled in the folder dialog; do not fall back to console input
+    if d is None:
+        if reason:
+            print("\n" + reason)
+        d = _prompt_workspace_console(initial)
+    if d is not None:
+        d = Path(d).resolve()
+        save_workspace_choice(d)
+        print("[garage] 资源目录已保存:", d, "->", _workspace_file())
+    return d
 
 
 # ---------------------------------------------------------------------------
@@ -332,6 +457,21 @@ def sanitize_config(m, cfg):
         paint = d["paint"]
     out["paint"] = paint.lower()
 
+    # per-category glass colours (hex or null = default baked Frame / Line / Back / Front colours)
+    gc_src = cfg.get("glassColors") if isinstance(cfg.get("glassColors"), dict) else {}
+    gc_def = d.get("glassColors") if isinstance(d.get("glassColors"), dict) else {}
+
+    def _hexcol(v, fb=None):
+        def ok(x):
+            return isinstance(x, str) and bool(re.match(r"^#[0-9a-fA-F]{6}$", x.strip()))
+        if ok(v):
+            return v.strip().lower()
+        if ok(fb):
+            return fb.strip().lower()
+        return None
+
+    out["glassColors"] = {k: _hexcol(gc_src.get(k), gc_def.get(k)) for k in ("front", "rear", "window")}
+
     # wheels
     sw = cfg.get("wheels") if isinstance(cfg.get("wheels"), dict) else {}
     dw = d["wheels"]
@@ -396,8 +536,13 @@ def sanitize_config(m, cfg):
     model = sp.get("model", dp.get("model"))
     if model not in lids:
         model = dp.get("model") if dp.get("model") in lids else (lids[0] if lids else None)
+    tids = [t["id"] for t in (m.get("plateTextures") or [])]
+    ptex = sp.get("texture")
+    if ptex not in tids:
+        ptex = None
     out["plates"] = {
         "model": model,
+        "texture": ptex,
         "front": bool(sp.get("front", dp.get("front", False))),
         "rear": bool(sp.get("rear", dp.get("rear", False))),
     }
@@ -512,6 +657,13 @@ def describe_config(m, cfg):
     bof, bor = int(wh.get("brakeOffsetFront") or 0), int(wh.get("brakeOffsetRear") or 0)
     if hof or hor or bof or bor:
         extras.append("横向偏移 轮毂 前%+d/后%+d · 刹车 前%+d/后%+d mm" % (hof, hor, bof, bor))
+    gc = cfg.get("glassColors") or {}
+    gsegs = []
+    for gk, glbl in (("front", "车头"), ("rear", "车尾"), ("window", "车窗")):
+        if gc.get(gk):
+            gsegs.append("%s %s" % (glbl, str(gc[gk]).upper()))
+    if gsegs:
+        extras.append("玻璃颜色 " + " / ".join(gsegs))
     accessories = scanner.build_accessories(m, cfg)
     return "；".join(labels + [a["label"] for a in accessories] + extras + [wheels])
 
@@ -544,7 +696,8 @@ def build_plan(m, cfg, options, job_id, label):
         if not opt or opt.get("embedded"):
             continue
         pe = {"slot": sid, "slotLabel": slot["label"], "id": opt["id"], "label": opt["label"],
-              "kind": opt["kind"], "code": opt["code"], "stock": bool(opt.get("stock"))}
+              "kind": opt["kind"], "code": opt["code"], "stock": bool(opt.get("stock")),
+              "glassCat": ("front" if sid == "front_kit" else "rear" if sid == "rear_kit" else "window")}
         if sid == "spoiler" and opt.get("mount"):
             # Series / Tuning spoilers are authored around the origin and ride on the *current*
             # rear kit's Spoiler socket (position + rotation + scale), like universal wings.
@@ -561,6 +714,18 @@ def build_plan(m, cfg, options, job_id, label):
             pe["pruneWing"] = dict(opt["wingPrune"])
         parts.append(pe)
     accessories = scanner.build_accessories(m, cfg)
+    # Selected plate face texture -> emit ``<mat>__pt`` variants using that diffuse map.
+    plate_tex_sel = None
+    plate_base_mats = set()
+    for a in accessories:
+        pt = a.get("plateTexture")
+        if not pt:
+            continue
+        plate_tex_sel = pt
+        mats = list(a.get("materials") or [])
+        plate_base_mats.update(mats)
+        a["materialMap"] = {mn: mn + "__pt" for mn in mats}
+        a["materials"] = [mn + "__pt" for mn in mats]
 
     w = m["wheels"]
     cw = cfg["wheels"]
@@ -673,8 +838,9 @@ def build_plan(m, cfg, options, job_id, label):
     used_set = set()
 
     def add_mat(name):
-        if name not in used_set and name in m["materials"]:
-            used_set.add(name); used_mats.append(name)
+        base = name[:-4] if name.endswith("__pt") and name[:-4] in m["materials"] else name
+        if base not in used_set and base in m["materials"]:
+            used_set.add(base); used_mats.append(base)
 
     for p in parts:
         opt = None
@@ -738,6 +904,43 @@ def build_plan(m, cfg, options, job_id, label):
         spec["blenderFiles"] = tex_files
         materials[mn] = spec
 
+    # Plate face texture variant: same model/material but diffuse swapped to the chosen artwork.
+    if plate_tex_sel:
+        for mn in sorted(plate_base_mats):
+            base_spec = materials.get(mn)
+            if not isinstance(base_spec, dict):
+                continue
+            vs = copy.deepcopy(base_spec)
+            vs["name"] = "%s__pt" % mn
+            vs["plateTexture"] = plate_tex_sel.get("id")
+            vs.setdefault("files", {})["diffuse"] = plate_tex_sel["file"]
+            vs.setdefault("maps", {})["diffuse"] = plate_tex_sel.get("url") or ("/api/tex?p=" + urllib.parse.quote(plate_tex_sel["file"]))
+            p_img, _mime = convert_texture(str(ws), str(TEX_CACHE), plate_tex_sel["file"], maxsize=2048,
+                                           want_alpha=False, quality=92)
+            vs.setdefault("blenderFiles", {})["diffuse"] = p_img
+            materials["%s__pt" % mn] = vs
+
+    # Custom glass colours are baked per mask channel (G=front lamp glass, B=rear lamp glass,
+    # R+clear=remaining windows/frames) into a single tint map with the original alpha map kept.
+    # Every glass mesh uses this ``<mat>__custom`` variant, so one mesh can carry several regions.
+    glass_colors = normalize_glass_colors(cfg.get("glassColors") or {})
+    if any(glass_colors.values()):
+        for mn in used_mats:
+            base_spec = materials.get(mn)
+            if not isinstance(base_spec, dict) or base_spec.get("kind") != "glass":
+                continue
+            mask_rel = (base_spec.get("files") or {}).get("mask")
+            if not mask_rel:
+                continue
+            gf = derive_glass(str(ws), str(TEX_CACHE), mask_rel, base_spec.get("glassParams") or {},
+                              maxsize=2048, colors=glass_colors)
+            vs = copy.deepcopy(base_spec)
+            vs["name"] = "%s__custom" % mn
+            vs["glassColors"] = {k: v for k, v in glass_colors.items() if v}
+            vs.setdefault("blenderFiles", {})["glassTint"] = gf["tint"]
+            vs["blenderFiles"]["glassAlpha"] = gf["alpha"]
+            materials["%s__custom" % mn] = vs
+
     # Animations
     anim_scope = (options or {}).get("animations", "all")
     if anim_scope == "none":
@@ -775,7 +978,7 @@ def build_plan(m, cfg, options, job_id, label):
     return {
         "schema": 1, "jobId": job_id, "createdAt": datetime.datetime.now().isoformat(timespec="seconds"),
         "workspace": str(ws), "car": m["car"], "config": cfg, "parts": parts, "accessories": accessories,
-        "wheels": wheel_plan, "rootGltf": m["skeleton"]["rootGltf"],
+        "wheels": wheel_plan, "rootGltf": m["skeleton"]["rootGltf"], "glassColors": glass_colors,
         # rigid whole-car resting pose (glTF frame: quat + translation) standing on the tyres
         "carPose": car_pose, "carLift": round(float(car_pose["translation"][1]), 5),
         "hasWheelData": bool(w["available"]), "wheelsMissingReason": None if w["available"] else "该车未导出根骨架/轮位，无法摆放轮组",
@@ -812,7 +1015,7 @@ def find_blender(preferred=None):
 
 def _run_export_job(job_id, plan, plan_path, blender_exe, open_blender):
     job = JOBS[job_id]
-    script = str(PROGRAM_DIR / "blender" / "import_car.py")
+    script = str(BLENDER_SCRIPT)
     cmd = [blender_exe, "-b", "--factory-startup", "--python", script, "--",
            "--plan", str(plan_path)] + (["--open"] if open_blender else [])
     job.update(status="running", stage="正在启动 Blender 并组装车辆…", progress=8)
@@ -985,7 +1188,17 @@ class Handler(BaseHTTPRequestHandler):
                         gparams = json.loads(base64.urlsafe_b64decode((gp_raw + pad).encode("ascii")).decode("utf-8"))
                     except Exception:
                         gparams = {}
-                    gf = derive_glass(str(WORKSPACE), str(TEX_CACHE), rel, gparams, maxsize=maxsize)
+                    gcolors = None
+                    if mode == "glassTint":
+                        gc_raw = qs.get("gc", [""])[0]
+                        if gc_raw:
+                            try:
+                                pad = "=" * (-len(gc_raw) % 4)
+                                gcolors = normalize_glass_colors(json.loads(
+                                    base64.urlsafe_b64decode((gc_raw + pad).encode("ascii")).decode("utf-8")))
+                            except Exception:
+                                gcolors = None
+                    gf = derive_glass(str(WORKSPACE), str(TEX_CACHE), rel, gparams, maxsize=maxsize, colors=gcolors)
                     return self._serve_file(Path(gf["tint" if mode == "glassTint" else "alpha"]), ctype="image/png", cache=True)
                 if mode in ("r2g", "lightmask"):
                     mask_rel = qs.get("m", [""])[0]
@@ -1173,10 +1386,38 @@ def main():
     ap.add_argument("--port", type=int, default=47800, help="监听端口（默认 47800）")
     ap.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
     ap.add_argument("--workspace", default=None,
-                    help="车辆资源目录（默认：NFS_Garage 的上级目录；也可用环境变量 NFS_WORKSPACE 或 NFS_Garage/workspace.txt 指定）")
+                    help="车辆资源目录（默认读取同目录 workspace.txt；首次启动会弹窗选择并保存）")
+    ap.add_argument("--pick-workspace", action="store_true", help="重新弹窗选择资源目录并保存")
     ap.add_argument("--blender", default=None, help="Blender 可执行文件路径（默认自动探测，也可用环境变量 NFS_BLENDER）")
     args = ap.parse_args()
-    WORKSPACE = resolve_workspace(args.workspace)
+    explicit = (args.workspace or "").strip() or (os.environ.get("NFS_WORKSPACE") or "").strip()
+    if args.pick_workspace and not explicit:
+        cur, _ = _read_saved_workspace()
+        picked = choose_workspace(cur if (cur and cur.is_dir()) else PROGRAM_DIR.parent,
+                                  "请选择 NFS 资源目录（包含 Common 与各车辆文件夹）。", allow_gui=True)
+        if picked is None:
+            print("[garage] 未选择资源目录，继续使用已保存/默认目录。")
+            WORKSPACE = resolve_workspace(None)
+        else:
+            WORKSPACE = picked
+    elif explicit:
+        WORKSPACE = _resolve_rel(explicit)
+    else:
+        saved, raw = _read_saved_workspace()
+        if saved is not None and saved.is_dir():
+            WORKSPACE = saved
+        else:
+            if raw and saved is not None:
+                reason = "上次保存的资源目录不存在：\n%s\n\n请重新选择 NFS 资源目录（包含 Common 与各车辆文件夹）。" % saved
+            else:
+                reason = "欢迎使用 NFS Garage！\n\n首次启动请选择 NFS 资源目录（解压后的资源根目录，里面包含 Common 文件夹与各车辆文件夹）。\n选择后会自动保存，下次启动不再询问。"
+            picked = choose_workspace(saved if (saved and saved.is_dir()) else PROGRAM_DIR.parent,
+                                      reason, allow_gui=True)
+            if picked is not None and picked.is_dir():
+                WORKSPACE = picked
+            else:
+                WORKSPACE = resolve_workspace(None)
+                print("[garage] 未选择资源目录，暂用:", WORKSPACE)
     scanner.WORKSPACE = WORKSPACE
     PREFERRED_BLENDER = args.blender
     con = CONFIG_DIR

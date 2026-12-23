@@ -289,22 +289,30 @@ class Viewer {
     return t;
   }
 
-  material(name) {
-    if (this.matCache.has(name)) return this.matCache.get(name);
-    const spec = (this.manifest && this.manifest.materials[name]) || null;
+  material(name, opts = {}) {
+    const spec0 = (this.manifest && this.manifest.materials[name]) || null;
+    const isGlass0 = !!(spec0 && (spec0.kind || 'detail') === 'glass');
+    const gkeys = ['front', 'rear', 'window'];
+    const gcolors = isGlass0 ? normGlassColors({ glassColors: opts.glassColors || {} }) : null;
+    const anyCustomGlass = !!isGlass0 && !!(gcolors.front || gcolors.rear || gcolors.window);
+    const plateTex = (!isGlass0 && opts.plateTex && opts.plateTex.url) ? opts.plateTex : null;
+    const gcKey = isGlass0 ? gkeys.map((k) => gcolors[k] || '-').join(',') : '';
+    const cacheKey = isGlass0 ? `${name}|gc:${gcKey}` : (plateTex ? `${name}|pt:${plateTex.id}` : name);
+    if (this.matCache.has(cacheKey)) return this.matCache.get(cacheKey);
+    const spec = spec0;
     let mat;
     if (!spec) {
       mat = new THREE.MeshStandardMaterial({ color: 0x1c1e24, metalness: 0.4, roughness: 0.5 });
       mat.name = name;
-      this.matCache.set(name, mat);
+      this.matCache.set(cacheKey, mat);
       return mat;
     }
     const kind = spec.kind || 'detail';
-    const maps = spec.maps || {};
+    const maps = plateTex ? Object.assign({}, spec.maps || {}, { diffuse: plateTex.url }) : (spec.maps || {});
     const uvSpec = spec.uv || {};
     const hooks = [];
     if (kind === 'paint') {
-      this.matCache.set(name, this.paintMat);
+      this.matCache.set(cacheKey, this.paintMat);
       return this.paintMat;
     }
     const load = (slot, nonColor, alpha) => {
@@ -319,20 +327,37 @@ class Viewer {
 
     if (kind === 'glass') {
       const c = (spec.baseColor || [0.109, 0.141, 0.162]).map((x) => Math.max(0.0, x));
-      const hasBaked = !!maps.glassAlpha;
       // glassTint / glassAlpha are baked from TEX_Glass_Mask channels + MAT_Glass props
-      // (Frame / Line / Back / Front colors & opacities); glass textures use UV1 (channel 1).
+      // (R = whole-car glass/frame, G = front lamp glass, B = rear lamp glass, none = clear
+      // front glass); glass textures use UV1 (channel 1).  Custom colours are applied *per
+      // channel* by the server baker (gc=...) into the tint map, so one material can tint only
+      // the selected region while the glassAlpha opacity map stays untouched.
+      const anyCustom = anyCustomGlass;
+      const hasTint = !!maps.glassTint;
+      const hasAlpha = !!maps.glassAlpha;
+      const fallbackColor = anyCustom ? new THREE.Color(anyCustom ? gcolors.front || gcolors.rear || gcolors.window : '#1c2028')
+        : new THREE.Color().setRGB(c[0], c[1], c[2], THREE.SRGBColorSpace);
       mat = new THREE.MeshPhysicalMaterial({
-        color: hasBaked ? 0xffffff : new THREE.Color().setRGB(c[0], c[1], c[2], THREE.SRGBColorSpace),
+        color: hasTint ? 0xffffff : fallbackColor,
         metalness: 0.0, roughness: spec.roughness == null ? 0.04 : spec.roughness,
-        transparent: true, opacity: hasBaked ? 1.0 : (spec.opacity == null ? 0.30 : spec.opacity),
+        transparent: true, opacity: hasAlpha ? 1.0 : (spec.opacity == null ? 0.30 : spec.opacity),
         clearcoat: 1.0, clearcoatRoughness: 0.03, envMapIntensity: 1.2, depthWrite: false, side: THREE.DoubleSide,
       });
       const n = load('normal', true, false); if (n) mat._normal = n;
-      if (hasBaked) {
-        const gt = load('glassTint', false, false); if (gt) mat._glassTint = gt;
+      if (hasAlpha) {
         const ga = load('glassAlpha', true, false); if (ga) mat._glassAlpha = ga;
-        mat._glassBaked = true;
+      }
+      if (hasTint) {
+        let tintUrl = maps.glassTint;
+        if (anyCustom) {
+          const gcObj = {};
+          for (const k of gkeys) gcObj[k] = gcolors[k] || null;
+          const b64 = btoa(JSON.stringify(gcObj)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+          tintUrl += (tintUrl.includes('?') ? '&' : '?') + 'gc=' + b64;
+        }
+        const chT = Number(uvSpec.glassTint != null ? uvSpec.glassTint : 1);
+        const gt = this._tex(tintUrl, false, false, chT);
+        if (gt) { hooks.push(gt); mat._glassTint = gt; }
       }
     } else if (kind === 'light') {
       mat = new THREE.MeshStandardMaterial({
@@ -409,8 +434,8 @@ class Viewer {
     };
     applyBase();
     for (const h of hooks) if (!h.tex) h.cbs.push(() => applyBase());
-    mat.name = name;
-    this.matCache.set(name, mat);
+    mat.name = anyCustomGlass ? `${name} (glass custom)` : (plateTex ? `${name} (${plateTex.id || 'tex'})` : name);
+    this.matCache.set(cacheKey, mat);
     return mat;
   }
 
@@ -499,18 +524,39 @@ class Viewer {
   }
 
   _addEntry(entry, matrix, parent, opts = {}) {
-    const mat = this.material(entry.matName || '');
+    const gspec = entry.matName && this.manifest && this.manifest.materials[entry.matName];
+    const isGlass = !!(gspec && gspec.kind === 'glass');
+    const mat = this.material(entry.matName || '', isGlass
+      ? { glassColors: opts.glassColors || this.glassColors }
+      : (opts.plateTex ? { plateTex: opts.plateTex } : {}));
+    let mesh;
     if (entry.skin && opts.skinned) {
-      return this._makeSkinned(entry, mat, parent, matrix);
+      mesh = this._makeSkinned(entry, mat, parent, matrix);
+    } else {
+      mesh = new THREE.Mesh(entry.geometry, mat);
+      mesh.matrixAutoUpdate = false;
+      mesh.matrix.copy(matrix).multiply(entry.matrix);
+      mesh.castShadow = !mat.transparent;
+      mesh.receiveShadow = true;
+      mesh.frustumCulled = false;
+      parent.add(mesh);
     }
-    const mesh = new THREE.Mesh(entry.geometry, mat);
-    mesh.matrixAutoUpdate = false;
-    mesh.matrix.copy(matrix).multiply(entry.matrix);
-    mesh.castShadow = !mat.transparent;
-    mesh.receiveShadow = true;
-    mesh.frustumCulled = false;
-    parent.add(mesh);
+    if (isGlass) {
+      mesh.userData.glassMatName = entry.matName;
+    }
     return mesh;
+  }
+
+  refreshGlassColors(colors) {
+    this.glassColors = normGlassColors({ glassColors: colors });
+    this.carGroup.traverse((o) => {
+      if (!o.isMesh || !o.userData || !o.userData.glassMatName) return;
+      const base = o.userData.glassMatName || 'MAT_Glass';
+      const m = this.material(base, { glassColors: this.glassColors });
+      o.material = m;
+      o.castShadow = !m.transparent;
+    });
+    this.scene.updateMatrixWorld(true);
   }
 
   // Remove connected shells that lie completely inside the embedded-wing box (Zonda rear kit):
@@ -624,6 +670,7 @@ class Viewer {
     const token = ++this.rebuildSeq;
     this.manifest = manifest;
     if (!manifest) return null;
+    const glassColors = this.glassColors = normGlassColors(cfg);
     const need = new Map();
     const body = [];
     const slotOf = (sid) => (manifest.slots || []).find((s) => s.id === sid);
@@ -663,6 +710,8 @@ class Viewer {
     // license plates: front / rear toggles are independent; each needs its mount on the selected kit
     const platesCfg = cfg.plates || {};
     const plateDef = (manifest.plates || []).find((p) => p.id === platesCfg.model);
+    const plateTexSel = platesCfg.texture
+      ? ((manifest.plateTextures || []).find((t) => t.id === platesCfg.texture) || null) : null;
     const plateItems = [];
     if (plateDef) {
       const lm = rearSock.License && rearSock.License.matrix;
@@ -703,7 +752,7 @@ class Viewer {
           const g = this._pruneEmbeddedWing(e.geometry, opt.wingPrune);
           if (g) entry = Object.assign({}, e, { geometry: g });
         }
-        this._addEntry(entry, M, this.carGroup, { skinned: true });
+        this._addEntry(entry, M, this.carGroup, { skinned: true, glassColors });
         tris += Math.floor((entry.geometry.index ? entry.geometry.index.count : entry.geometry.attributes.position.count) / 3);
         meshes++;
       }
@@ -713,7 +762,7 @@ class Viewer {
       if (!part) continue;
       ids.add(it.opt.id);
       for (const e of part.entries) {
-        this._addEntry(e, it.mount, this.carGroup, { skinned: false });
+        this._addEntry(e, it.mount, this.carGroup, { skinned: false, plateTex: plateTexSel });
         tris += Math.floor((e.geometry.index ? e.geometry.index.count : e.geometry.attributes.position.count) / 3);
         meshes++;
       }
@@ -1322,11 +1371,16 @@ function accessoryState(cfg = S.cfg) {
   };
 }
 
+function plateTextures() { return (S.manifest && S.manifest.plateTextures) || []; }
+function plateTextureById(id) { return id ? (plateTextures().find((t) => t.id === id) || null) : null; }
+
 function platesSummary(cfg = S.cfg, acc = accessoryState(cfg)) {
   const pc = cfg.plates || {};
   const def = acc.plates.find((p) => p.id === pc.model) || null;
+  const tex = plateTextureById(pc.texture);
+  const defTex = def ? plateTextureById(def.defaultTexture) : null;
   const front = !!(pc.front && acc.frontPlateMount), rear = !!(pc.rear && acc.rearPlateMount);
-  return { def, front, rear, active: !!(def && (front || rear)) };
+  return { def, tex, defTex, front, rear, active: !!(def && (front || rear)) };
 }
 
 function summarize(cfg = S.cfg) {
@@ -1384,10 +1438,16 @@ function summarize(cfg = S.cfg) {
     changes.push('offsets');
   }
   if ((cfg.paint || '').toLowerCase() !== (d.paint || '').toLowerCase()) { parts.push('自定义车漆'); changes.push('paint'); }
+  const gcNow = normGlassColors(cfg), gcDef = normGlassColors(d);
+  const glassChanged = GLASS_KEYS.filter((k) => { const a = gcNow[k]; return a && a !== gcDef[k]; });
+  if (glassChanged.length) {
+    parts.push(`玻璃颜色 ${glassChanged.map((k) => `${GLASS_LABELS[k]} ${gcNow[k].toUpperCase()}`).join(' / ')}`);
+    changes.push('glass');
+  }
   const ps = platesSummary(cfg, acc);
   if (ps.active) {
     const pos = [ps.front ? '前' : '', ps.rear ? '后' : ''].filter(Boolean).join('/');
-    parts.push(`车牌 ${ps.def.label}（${pos}）`); changes.push('plates');
+    parts.push(`车牌 ${ps.def.label}${ps.tex ? ' · ' + ps.tex.label : ''}（${pos}）`); changes.push('plates');
   }
   const platesSame = !ps.active;   // default is "no plates installed"
   const dimsSame = ['front', 'rear'].every((ax) => {
@@ -1398,7 +1458,7 @@ function summarize(cfg = S.cfg) {
     && (cfg.paint || '').toLowerCase() === (d.paint || '').toLowerCase()
     && wh.hub === dw.hub && wh.tyre === dw.tyre && wh.brake === dw.brake
     && !!wh.staggered === !!dw.staggered && dimsSame && (wh.brakeScale || 1) === 1 && platesSame
-    && !rideChanged && !groundChanged && !offsetsChanged;
+    && !rideChanged && !groundChanged && !offsetsChanged && !glassChanged.length;
   return { parts, changes, isStock, text: parts.join('；') || '原厂状态' };
 }
 
@@ -1492,7 +1552,7 @@ function updateMeta(stats) {
   const ps = platesSummary(c, acc);
   if (ps.active) {
     const pos = [ps.front ? '前' : '', ps.rear ? '后' : ''].filter(Boolean).join('/');
-    chips.push(`<span class="strip-chip"><b>车牌</b> ${esc(ps.def.label)}（${pos}）</span>`);
+    chips.push(`<span class="strip-chip"><b>车牌</b> ${esc(ps.def.label)}${ps.tex ? ' · ' + esc(ps.tex.label) : ''}（${pos}）</span>`);
   }
   const hub = getHub(c), tyre = getTyre(c);
   if (m.wheels.available) {
@@ -1507,6 +1567,9 @@ function updateMeta(stats) {
   } else {
     chips.push(`<span class="strip-chip"><b>轮组</b> 不可用（缺根骨架）</span>`);
   }
+  const gcStrip = normGlassColors(c);
+  const gsegs = GLASS_KEYS.filter((k) => gcStrip[k]).map((k) => `${GLASS_LABELS[k].replace('玻璃', '')} ${gcStrip[k].toUpperCase()}`);
+  if (gsegs.length) chips.push(`<span class="strip-chip"><b>玻璃</b> ${esc(gsegs.join(' / '))}</span>`);
   chips.push(`<span class="strip-chip paint"><span class="strip-dot" style="background:${esc(c.paint)}"></span>${esc(c.paint.toUpperCase())}</span>`);
   if (m.kits.length) {
     const ak = activeKit();
@@ -1537,6 +1600,55 @@ function renderPanel(opts = {}) {
 
 /* ---------- parts tab ---------- */
 const PAINT_SWATCHES = ['#e8560f', '#ff5a1f', '#ffcb3d', '#55e6a5', '#4f8fd6', '#7c5cff', '#e5e7eb', '#111318', '#8b1f2f'];
+const GLASS_KEYS = ['front', 'rear', 'window'];
+const GLASS_LABELS = { front: '车头玻璃', rear: '车尾玻璃', window: '车窗' };
+
+function normGlassColor(v) {
+  return (typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v.trim())) ? v.trim().toLowerCase() : null;
+}
+
+function normGlassColors(cfg) {
+  const src = (cfg && cfg.glassColors && typeof cfg.glassColors === 'object') ? cfg.glassColors : {};
+  return { front: normGlassColor(src.front), rear: normGlassColor(src.rear), window: normGlassColor(src.window) };
+}
+
+function defaultGlassHex() {
+  const spec = (S.manifest && S.manifest.materials && S.manifest.materials['MAT_Glass']) || {};
+  const gp = spec.glassParams || {};
+  const c = gp.clearColor || spec.baseColor || [0.28, 0.33, 0.38];
+  const toSrgb = (x) => {
+    const v = Math.max(0, Math.min(1, Number(x) || 0));
+    const s = v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055;
+    return Math.round(Math.max(0, Math.min(1, s)) * 255).toString(16).padStart(2, '0');
+  };
+  return '#' + [c[0], c[1], c[2]].map(toSrgb).join('');
+}
+
+function glassColorsHTML() {
+  const gc = normGlassColors(S.cfg);
+  const defHex = defaultGlassHex();
+  const defs = [
+    ['front', '车头玻璃', '只上色车头灯罩玻璃（遮罩 G 通道）'],
+    ['rear', '车尾玻璃', '只上色车尾灯罩玻璃（遮罩 B 通道）'],
+    ['window', '车窗 / 全车玻璃', '其余玻璃：前后挡风、侧窗与玻璃边框（遮罩 R 通道与未遮罩玻璃）'],
+  ];
+  const rows = defs.map(([key, label, desc]) => {
+    const cur = gc[key];
+    const shown = cur || defHex;
+    return `<div class="glass-row">
+        <label class="paint-picker" style="background:${esc(shown)}" title="选择${label}颜色"><input type="color" class="glass-picker" data-glass="${key}" value="${esc(shown)}" aria-label="${label}" /></label>
+        <div class="glass-info"><div class="switch-label">${label}</div><div class="switch-desc">${desc} · <span data-glass-state="${key}">${cur ? '自定义 ' + cur.toUpperCase() : '默认配色'}</span></div></div>
+      </div>`;
+  }).join('');
+  const any = !!(gc.front || gc.rear || gc.window);
+  return `<div class="section">
+      <div class="section-head"><div><div class="section-title"><span class="idx">03</span>玻璃颜色</div></div><button class="link-btn" id="resetGlassColors" ${any ? '' : 'disabled'}>恢复默认</button></div>
+      <div class="slot-card glass-card">
+        ${rows}
+        <p class="section-note" style="margin-top:9px">自定义颜色按 <code>TEX_Glass_Mask</code> 通道分区域着色：G 通道只作用于车头灯罩玻璃，B 通道只作用于车尾灯罩玻璃，其余车窗 / 挡风玻璃区域对应 R 通道与未遮罩玻璃，互不影响。透明度贴图保持原样，不会改动透光程度；点「恢复默认」还原原厂玻璃着色。</p>
+      </div>
+    </div>`;
+}
 
 function partsHTML() {
   const m = S.manifest, c = S.cfg, d = m.defaultConfig;
@@ -1590,22 +1702,34 @@ function partsHTML() {
     </div>`;
   }).join('') : `<div class="empty-state"><b>这台车没有额外的外观套件文件</b>在它的文件夹里只找到 FullStock 原厂件。<br>你仍然可以更换车漆、轮毂、轮胎并调整轮毂尺寸。</div>`;
 
-  // license plate card (5 plate models from Common/License; front / rear toggles are independent)
+  // license plate card (5 plate models from Common/License; front / rear toggles are independent;
+  // each model can also pair with any face texture variant found in Common/License/Textures)
   const pl = c.plates || {};
   const plateDef = acc.plates.find((p) => p.id === pl.model);
   const frontOn = !!(pl.front && acc.frontPlateMount), rearOn = !!(pl.rear && acc.rearPlateMount);
   const plateBtns = acc.plates.map((p) =>
     `<button class="chip ${pl.model === p.id ? 'active' : ''}" data-plate-model="${esc(p.id)}" title="${esc(p.label)} · ${fmtInt(p.tris || 0)} 面">${esc(p.label)}</button>`).join('');
+  const pTextures = plateTextures();
+  const curPTex = plateTextureById(pl.texture);
+  const defPTex = plateDef ? plateTextureById(plateDef.defaultTexture) : null;
+  const pTexBtns = [
+    `<button class="chip ${!curPTex ? 'active' : ''}" data-plate-texture="" title="使用当前车牌样式自带的原厂贴图">默认${defPTex ? '（' + esc(defPTex.label) + '）' : ''}</button>`,
+    ...pTextures.map((t) =>
+      `<button class="chip ${curPTex && curPTex.id === t.id ? 'active' : ''}" data-plate-texture="${esc(t.id)}" title="${esc(t.label)} · ${esc(t.file || '')}">${esc(t.label)}</button>`),
+  ].join('');
+  const plateTexHTML = pTextures.length ? `
+        <div class="slot-head" style="margin-top:12px"><div class="slot-name">车牌贴图</div><div class="slot-current">${esc(curPTex ? curPTex.label : (defPTex ? '默认 · ' + defPTex.label : '默认'))}</div></div>
+        <div class="chips">${pTexBtns}</div>` : '';
   const plateHTML = acc.plates.length ? `<div class="section">
-      <div class="section-head"><div><div class="section-title"><span class="idx">04</span>车牌</div></div><span class="paint-hex">${acc.rearPlateMount || acc.frontPlateMount ? '可安装' : '无安装位'}</span></div>
+      <div class="section-head"><div><div class="section-title"><span class="idx">05</span>车牌</div></div><span class="paint-hex">${acc.rearPlateMount || acc.frontPlateMount ? '可安装' : '无安装位'}</span></div>
       <div class="slot-card">
         <div class="slot-head"><div class="slot-name">车牌样式</div><div class="slot-current">${esc(plateDef ? plateDef.label : '—')}</div></div>
-        <div class="chips">${plateBtns}</div>
+        <div class="chips">${plateBtns}</div>${plateTexHTML}
         <div class="chips" style="margin-top:8px">
           <button class="chip ${frontOn ? 'active' : ''}" data-plate-toggle="front" ${acc.frontPlateMount ? '' : 'disabled title="当前前包围没有可用的前车牌位置"'}>前车牌：${frontOn ? '已安装' : '不安装'}</button>
           <button class="chip ${rearOn ? 'active' : ''}" data-plate-toggle="rear" ${acc.rearPlateMount ? '' : 'disabled title="当前后包围没有 License 安装位"'}>后车牌：${rearOn ? '已安装' : '不安装'}</button>
         </div>
-        <p class="section-note" style="margin-top:8px">前 / 后车牌可独立开关。后车牌挂在当前后包围的 <code>License</code> 安装位（位置 / 旋转 / 缩放）；原始资源没有前车牌安装点，前车牌按当前前包围中轴线的前表面自动定位。配件没有安装位时对应开关会自动禁用且不安装。</p>
+        <p class="section-note" style="margin-top:8px">前 / 后车牌可独立开关。后车牌挂在当前后包围的 <code>License</code> 安装位（位置 / 旋转 / 缩放）；原始资源没有前车牌安装点，前车牌按当前前包围中轴线的前表面自动定位。每个车牌模型都可切换 <code>Common/License/Textures</code> 下的贴图变体（会同步应用到预览与 Blender 导出）；配件没有安装位时对应开关会自动禁用且不安装。</p>
       </div>
     </div>` : '';
 
@@ -1622,8 +1746,9 @@ function partsHTML() {
       </div>
       <p class="section-note" style="margin-top:9px">车漆颜色会同步到预览和 Blender 车漆材质（金属漆 + 清漆层）。</p>
     </div>
+    ${glassColorsHTML()}
     <div class="section">
-      <div class="section-head"><div><div class="section-title"><span class="idx">03</span>外观部件</div></div></div>
+      <div class="section-head"><div><div class="section-title"><span class="idx">04</span>外观部件</div></div></div>
       ${slotHTML}
     </div>
     ${plateHTML}`;
@@ -1898,6 +2023,29 @@ function setPaintLive(hex) {
   if (S.tab === 'parts') $$('.kit-btn').forEach((b) => { if (b.dataset.kit === '__stock') b.classList.toggle('active', sum.isStock); });
 }
 
+function setGlassColorLive(key, hex) {
+  const h = normGlassColor(hex);
+  if (!h || !GLASS_KEYS.includes(key)) return;
+  if (!S.cfg.glassColors) S.cfg.glassColors = { front: null, rear: null, window: null };
+  S.cfg.glassColors[key] = h;
+  S.presetId = null;
+  S.viewer.refreshGlassColors(S.cfg.glassColors);
+  const state = $(`[data-glass-state="${key}"]`); if (state) state.textContent = `自定义 ${h.toUpperCase()}`;
+  const pick = $(`input.glass-picker[data-glass="${key}"]`);
+  if (pick) { pick.value = h; const wrap = pick.closest('.paint-picker'); if (wrap) wrap.style.background = h; }
+  const rb = $('#resetGlassColors'); if (rb) rb.disabled = false;
+  updateMeta();
+}
+
+function resetGlassColors() {
+  if (!S.cfg.glassColors) S.cfg.glassColors = { front: null, rear: null, window: null };
+  for (const k of GLASS_KEYS) S.cfg.glassColors[k] = null;
+  S.presetId = null;
+  S.viewer.refreshGlassColors(S.cfg.glassColors);
+  renderPanel(); updateMeta();
+  toast('已恢复默认玻璃颜色');
+}
+
 function applyKit(kitId) {
   const m = S.manifest;
   if (kitId === '__stock') {
@@ -2001,6 +2149,7 @@ function resetDims() {
 
 async function onPanelClick(e) {
   const t = e.target;
+  if (t.closest('#resetGlassColors')) { resetGlassColors(); return; }
   // clicking the text/row of a switch toggles its checkbox (the tiny track is not the only target)
   const tglRow = t.closest('.switch-row[data-toggle]');
   if (tglRow && !t.closest('label.switch')) {
@@ -2012,8 +2161,16 @@ async function onPanelClick(e) {
   if (kitBtn) { applyKit(kitBtn.dataset.kit); return; }
   const pModel = t.closest('[data-plate-model]');
   if (pModel) {
-    if (!S.cfg.plates) S.cfg.plates = { model: null, front: false, rear: false };
+    if (!S.cfg.plates) S.cfg.plates = { model: null, texture: null, front: false, rear: false };
     S.cfg.plates.model = pModel.dataset.plateModel;
+    S.presetId = null;
+    renderPanel(); updateMeta(); rebuildAndUpdate(false);
+    return;
+  }
+  const pTex = t.closest('[data-plate-texture]');
+  if (pTex) {
+    if (!S.cfg.plates) S.cfg.plates = { model: null, texture: null, front: false, rear: false };
+    S.cfg.plates.texture = pTex.dataset.plateTexture || null;
     S.presetId = null;
     renderPanel(); updateMeta(); rebuildAndUpdate(false);
     return;
@@ -2120,6 +2277,7 @@ function onPanelChange(e) {
 
 function onPanelInput(e) {
   const t = e.target;
+  if (t.classList && t.classList.contains('glass-picker')) { setGlassColorLive(t.dataset.glass, t.value); return; }
   if (t.id === 'paintPicker') { setPaintLive(t.value); return; }
   if (t.id === 'presetName') { S.presetName = t.value; return; }
   onSliderInput(e);
@@ -2159,10 +2317,13 @@ async function loadPreset(id) {
     }
   }
   if (pc.paint && /^#[0-9a-fA-F]{6}$/.test(pc.paint)) S.cfg.paint = pc.paint.toLowerCase();
+  S.cfg.glassColors = normGlassColors(pc.glassColors ? { glassColors: pc.glassColors } : {});
   S.cfg.plates = clone(S.manifest.defaultConfig.plates || { model: null, front: false, rear: false });
   if (pc.plates && typeof pc.plates === 'object') {
     const lids = (S.manifest.plates || []).map((p) => p.id);
     if (lids.includes(pc.plates.model)) S.cfg.plates.model = pc.plates.model;
+    const tids = (S.manifest.plateTextures || []).map((t) => t.id);
+    S.cfg.plates.texture = tids.includes(pc.plates.texture) ? pc.plates.texture : null;
     S.cfg.plates.front = !!pc.plates.front;
     S.cfg.plates.rear = !!pc.plates.rear;
   }

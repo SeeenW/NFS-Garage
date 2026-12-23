@@ -14,7 +14,7 @@ import struct
 import urllib.parse
 from pathlib import Path
 
-from materials import (CAR_DEFAULT_PAINTS, TextureIndex, hex_to_rgb, make_material_resolver,
+from materials import (CAR_DEFAULT_PAINTS, TextureIndex, _tex_ref, hex_to_rgb, make_material_resolver,
                        parse_matfile)
 
 PROGRAM_DIR = Path(__file__).resolve().parent
@@ -43,6 +43,21 @@ STOCK_SPOILER_IN_KIT = ("zonda-cinque-coupe-2009",)
 # every shell lying completely inside this box belongs to the stock wing assembly.
 WING_BOX = {"xMax": -1.55, "yMin": 0.62, "yMax": 0.85}
 EMBEDDED_SPOILER_ID = "__embedded__"
+
+# License plate face textures available under Common/License/Textures (*_D.png).  Every plate
+# model can be paired with any of these 2:1 face textures (defaults per model come from the
+# model's own material).  Unknown names fall back to "个性贴图 <number>".
+PLATE_TEXTURE_LABELS = {
+    "TEX_CN_License": "中国蓝牌",
+    "TEX_CN_G_License": "中国新能源绿牌",
+    "TEX_EU_License": "欧盟白牌",
+    "TEX_EU_Y_License": "欧盟黄牌",
+    "TEX_JP_License": "日本白牌",
+    "TEX_License_Base": "通用深色牌",
+    "TEX_License_NFSM": "NFS 纪念牌",
+}
+PLATE_TEXTURE_ORDER = ["TEX_CN_License", "TEX_CN_G_License", "TEX_EU_License", "TEX_EU_Y_License",
+                       "TEX_JP_License", "TEX_License_Base", "TEX_License_NFSM"]
 
 SLOT_LABELS = {
     "base": "车身 / 宽体",
@@ -309,9 +324,21 @@ def classify_part(stem, dir_rel=""):
         if re.search(pat, s):
             code = (re.findall(r"(\d{4})$", s) or [""])[0]
             return (kind, code, None, None)
-    m = re.match(r"^SM_Hub_(Front_|Rear_)?(FL|FR|RL|RR|L|R)_(\d{3,4})$", s)
+    # Hubs: optional Front_/Rear_ prefix and optional axle style suffix (`..._2100_01/02`,
+    # Countach kit 1001 uses 01 = front axle hub, 02 = rear axle hub for the same design).
+    m = re.match(r"^SM_Hub_(Front_|Rear_)?(FL|FR|RL|RR|L|R)_(\d{3,4})(?:_(\d{2}))?$", s)
     if m:
-        return ("hub", m.group(3), m.group(2), m.group(1) or "")
+        pre, side, code, suf = m.group(1) or "", m.group(2), m.group(3), m.group(4)
+        left = side in ("L", "FL", "RL")
+        if suf == "01":
+            side = "FL" if left else "FR"
+        elif suf == "02":
+            side = "RL" if left else "RR"
+        if pre.startswith("Front"):
+            side = "FL" if left else "FR"
+        elif pre.startswith("Rear"):
+            side = "RL" if left else "RR"
+        return ("hub", code, side, "")
     m = re.match(r"^SM_Tyre_(?:.*_)?(FL|FR|RL|RR|L|R)_(\d{3,4})$", s)
     if m:
         return ("tyre", m.group(2), m.group(1), None)
@@ -1247,15 +1274,27 @@ def build_accessories(m, cfg):
     pl = cfg.get("plates") or {}
     plate = next((p for p in (m.get("plates") or []) if p["id"] == pl.get("model")), None)
     if plate:
+        ptex = None
+        pid = pl.get("texture")
+        if pid:
+            ptex = next((t for t in (m.get("plateTextures") or []) if t.get("id") == pid), None)
+        def _plabel(side):
+            return "%s%s（%s）" % (plate["label"], (" · " + ptex["label"]) if ptex else "", side)
         rear_m = (rsock.get("License") or {}).get("matrix")
         if pl.get("rear") and rear_m:
-            out.append({"role": "plate_rear", "id": plate["id"], "label": plate["label"] + "（后）",
-                        "matrix": rear_m, "materials": plate.get("materials", [])})
+            it = {"role": "plate_rear", "id": plate["id"], "label": _plabel("后"),
+                  "matrix": rear_m, "materials": plate.get("materials", [])}
+            if ptex:
+                it["plateTexture"] = ptex
+            out.append(it)
         fopt = slot_option(m, "front_kit", parts.get("front_kit")) or {}
         front_m = (fopt.get("frontPlate") or {}).get("matrix")
         if pl.get("front") and front_m:
-            out.append({"role": "plate_front", "id": plate["id"], "label": plate["label"] + "（前）",
-                        "matrix": front_m, "materials": plate.get("materials", [])})
+            it = {"role": "plate_front", "id": plate["id"], "label": _plabel("前"),
+                  "matrix": front_m, "materials": plate.get("materials", [])}
+            if ptex:
+                it["plateTexture"] = ptex
+            out.append(it)
     return out
 
 
@@ -1846,6 +1885,41 @@ def build_manifest(car, workspace=None):
     for mn in used_names:
         materials[mn] = resolve_mat(mn)
 
+    # ---- license plate face texture variants (Common/License/Textures/*_D.png) ----
+    # Plate geometry uses a full 0..1 2:1 UV layout, so any face texture can be swapped onto
+    # any plate model.  ``defaultTexture`` records the artwork each model ships with.
+    plate_textures = []
+    lic_tex_dir = workspace / "Common" / "License" / "Textures"
+    if lic_tex_dir.is_dir():
+        found = []
+        for f in sorted(lic_tex_dir.iterdir()):
+            if not f.is_file():
+                continue
+            mm = re.match(r"^(TEX_.+)_D\.png$", f.name, re.I)
+            if not mm:
+                continue
+            tid = mm.group(1)
+            lbl = PLATE_TEXTURE_LABELS.get(tid)
+            if not lbl:
+                num = re.search(r"(\d{4})$", tid)
+                lbl = "个性贴图 %s" % num.group(1) if num else tid
+            rel = ws_rel(f, workspace)
+            found.append({"id": tid, "label": lbl, "name": f.stem, "file": rel,
+                          "url": _tex_ref(workspace, rel)})
+        def _pt_key(t):
+            oid = t["id"]
+            return (PLATE_TEXTURE_ORDER.index(oid) if oid in PLATE_TEXTURE_ORDER else len(PLATE_TEXTURE_ORDER), oid)
+        found.sort(key=_pt_key)
+        plate_textures = found
+    for p in common_licenses:
+        own = None
+        for mn in p.get("materials", []):
+            rel = ((materials.get(mn) or {}).get("files") or {}).get("diffuse")
+            if rel:
+                own = rel
+                break
+        p["defaultTexture"] = next((t["id"] for t in plate_textures if t["file"] == own), None)
+
     # default paint: first paint material used by stock base/front/rear kits
     paint_mats = []
     for r in sorted([r for r in records if r["group"] == "stock"], key=lambda r: 0 if r["kind"] in ("base", "front_kit", "rear_kit") else 1):
@@ -1893,7 +1967,7 @@ def build_manifest(car, workspace=None):
     default_config = {
         "parts": parts_default,
         "paint": default_paint,
-        "plates": {"model": default_plate, "front": False, "rear": False},
+        "plates": {"model": default_plate, "texture": None, "front": False, "rear": False},
         "wheels": {
             "hub": hub0["id"] if hub0 else None,
             "tyre": default_tyre_id,
@@ -1910,6 +1984,8 @@ def build_manifest(car, workspace=None):
             "brakeOffsetFront": 0,
             "brakeOffsetRear": 0,
         },
+        # per-category glass colours (hex or null = original baked Frame/Line/Back/Front colours)
+        "glassColors": {"front": None, "rear": None, "window": None},
     }
 
     # ---- manifest -----------------------------------------------------------
@@ -1936,6 +2012,7 @@ def build_manifest(car, workspace=None):
         "materials": materials,
         "spoilers": common_spoilers,
         "plates": common_licenses,
+        "plateTextures": plate_textures,
         "skeleton": {"rootGltf": root_rec["id"] if root_rec else None, "bones": root_bones},
         "defaultConfig": default_config,
         "stats": {
