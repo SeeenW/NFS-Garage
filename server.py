@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import base64
 import copy
+import hashlib
 import datetime
 import json
 import math
@@ -29,7 +30,7 @@ from pathlib import Path
 
 import scanner
 from materials import (convert_texture, convert_derived, derive_glass, ensure_carbon_texture, CARBON_SRC,
-                       normalize_glass_colors)
+                       normalize_glass_colors, derive_light_emit, derive_interior_emit, derive_alpha_tile)
 from scanner import derive_outer
 
 # When packaged as a PyInstaller executable, bundled read-only assets live in sys._MEIPASS
@@ -294,9 +295,16 @@ def apply_anim_overrides(car_id, m):
         if valid:
             a["rotPerm"] = valid["perm"]
             a["rotSigns"] = valid["signs"]
+        a["override"] = bool(valid)
+        sides = {}
+        raw_sides = ov.get("sides") if isinstance(ov, dict) and isinstance(ov.get("sides"), dict) else {}
+        for sk in ("L", "R"):
+            sv = _valid_rot_override((raw_sides.get(sk) or {}).get("perm"), (raw_sides.get(sk) or {}).get("signs"))
+            if sv:
+                sides[sk] = sv
+        a["sideFixes"] = sides
+        if sides:
             a["override"] = True
-        else:
-            a["override"] = False
     return m
 
 
@@ -433,6 +441,34 @@ def kit_track_offsets(m, parts_cfg):
     return out
 
 
+HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+PAINT_TYPES = ("solid", "metallic", "pearl", "matte", "chameleon")
+
+
+def _hex_or(v, fb):
+    if isinstance(v, str) and HEX_RE.match(v.strip()):
+        return v.strip().lower()
+    return fb
+
+
+def _bool_or(v, fb):
+    return bool(v) if isinstance(v, bool) else bool(fb)
+
+
+def _transform3_out(src, fb):
+    t = scanner.normalize_transform3(src if isinstance(src, dict) else fb, fb if isinstance(fb, dict) else {}, 2000.0)
+    return {k: t[k] for k in ("dx", "dy", "dz", "rx", "ry", "rz", "sx", "sy", "sz")}
+
+
+def _zone_adj_out(src, fb=None):
+    src = src if isinstance(src, dict) else {}
+    fb = fb if isinstance(fb, dict) else {}
+    out = {}
+    for z in ("front", "rear", "left", "right"):
+        out[z] = _transform3_out(src.get(z) or {}, fb.get(z) or {})
+    return out
+
+
 def sanitize_config(m, cfg):
     m = copy.deepcopy(m)
     d = m["defaultConfig"]
@@ -564,6 +600,97 @@ def sanitize_config(m, cfg):
         "frontAdj": fadj,
         "rearAdj": radj,
     }
+
+    # ---- multi-zone car paints (colour + paint type + clearcoat per paint material) ----
+    dpaints = d.get("paints") if isinstance(d.get("paints"), dict) else {}
+    spaints = cfg.get("paints") if isinstance(cfg.get("paints"), dict) else {}
+    zone_order = list(dpaints.keys())
+    if not zone_order:
+        zone_order = ["paint"]
+        dpaints = {"paint": {"color": d.get("paint", "#c0392b"), "color2": "#ffffff", "type": "metallic",
+                             "metallic": 0.72, "roughness": 0.27, "clearcoat": 0.85, "clearcoatRoughness": 0.06}}
+    out_paints = {}
+    legacy_paint = _hex_or(cfg.get("paint"), None)
+    for i, zn in enumerate(zone_order):
+        zd = dpaints.get(zn) if isinstance(dpaints.get(zn), dict) else {}
+        zs = spaints.get(zn) if isinstance(spaints.get(zn), dict) else {}
+        fb_col = _hex_or(zd.get("color"), _hex_or(d.get("paint"), "#c0392b"))
+        if i == 0 and not zs and legacy_paint:
+            fb_col = legacy_paint
+        col = _hex_or(zs.get("color"), fb_col)
+        col2 = _hex_or(zs.get("color2"), _hex_or(zd.get("color2"), "#ffffff"))
+        ptype = zs.get("type") if zs.get("type") in PAINT_TYPES else (zd.get("type") if zd.get("type") in PAINT_TYPES else "metallic")
+        out_paints[zn] = {
+            "color": col, "color2": col2, "type": ptype,
+            "metallic": round(_f(zs.get("metallic"), float(zd.get("metallic", 0.72)), 0.0, 1.0), 3),
+            "roughness": round(_f(zs.get("roughness"), float(zd.get("roughness", 0.27)), 0.02, 1.0), 3),
+            "clearcoat": round(_f(zs.get("clearcoat"), float(zd.get("clearcoat", 0.85)), 0.0, 1.0), 3),
+            "clearcoatRoughness": round(_f(zs.get("clearcoatRoughness"), float(zd.get("clearcoatRoughness", 0.06)), 0.01, 1.0), 3),
+        }
+    out["paints"] = out_paints
+    if zone_order:
+        out["paint"] = out_paints[zone_order[0]]["color"]
+
+    # ---- lights, underglow, exhaust, steering, alpha pre-tiling ----
+    dl = d.get("lights") if isinstance(d.get("lights"), dict) else {}
+    sl = cfg.get("lights") if isinstance(cfg.get("lights"), dict) else {}
+
+    def _light_adj(k, extra_adj=True):
+        sd = sl.get(k) if isinstance(sl.get(k), dict) else {}
+        dd = dl.get(k) if isinstance(dl.get(k), dict) else {}
+        o = {"color": _hex_or(sd.get("color"), _hex_or(dd.get("color"), "#ffffff"))}
+        if "redundant" in dd or "redundant" in sd:
+            o["redundant"] = _bool_or(sd.get("redundant"), dd.get("redundant", False))
+        if extra_adj:
+            o.update(scanner.normalize_mount_adj(sd if sd else dd, 1500.0))
+        return o
+
+    out["lights"] = {
+        "head": _light_adj("head", True), "tail": _light_adj("tail", True),
+        "reverse": _light_adj("reverse", False), "interior": _light_adj("interior", False),
+    }
+    du = d.get("underglow") if isinstance(d.get("underglow"), dict) else {}
+    su = cfg.get("underglow") if isinstance(cfg.get("underglow"), dict) else {}
+    zones_d = du.get("zones") if isinstance(du.get("zones"), dict) else {"front": True, "rear": True, "left": True, "right": True}
+    zones_s = su.get("zones") if isinstance(su.get("zones"), dict) else {}
+    out_ug = {
+        "installed": _bool_or(su.get("installed"), du.get("installed", False)),
+        "zones": {z: _bool_or(zones_s.get(z), zones_d.get(z, True)) for z in ("front", "rear", "left", "right")},
+        "color": _hex_or(su.get("color"), _hex_or(du.get("color"), "#19e3ff")),
+        "brightness": round(_f(su.get("brightness"), float(du.get("brightness", 1.0)), 0.1, 3.0), 2),
+        "redundant": _bool_or(su.get("redundant"), du.get("redundant", True)),
+    }
+    out_ug.update(_transform3_out(su, du))
+    out_ug["zoneAdj"] = _zone_adj_out(su.get("zoneAdj"), du.get("zoneAdj") or {})
+    out["underglow"] = out_ug
+    de = d.get("exhaust") if isinstance(d.get("exhaust"), dict) else {}
+    se = cfg.get("exhaust") if isinstance(cfg.get("exhaust"), dict) else {}
+    out_ex = {
+        "installed": _bool_or(se.get("installed"), de.get("installed", False)),
+        "color": _hex_or(se.get("color"), _hex_or(de.get("color"), "#ff7a1a")),
+        "redundant": _bool_or(se.get("redundant"), de.get("redundant", True)),
+    }
+    out_ex.update(_transform3_out(se, de))
+    out["exhaust"] = out_ex
+    ds = d.get("steer") if isinstance(d.get("steer"), dict) else {}
+    ss = cfg.get("steer") if isinstance(cfg.get("steer"), dict) else {}
+    out["steer"] = {"angle": round(_f(ss.get("angle"), float(ds.get("angle", 0.0)), -45.0, 45.0), 1)}
+    da = d.get("alphaTile") if isinstance(d.get("alphaTile"), dict) else {}
+    sa = cfg.get("alphaTile") if isinstance(cfg.get("alphaTile"), dict) else {}
+    out_at = {}
+    for mn in (m.get("alphaTileMats") or []):
+        mm = mn.get("mat")
+        if not mm:
+            continue
+        dd = da.get(mm) if isinstance(da.get(mm), dict) else {}
+        ss2 = sa.get(mm) if isinstance(sa.get(mm), dict) else {}
+        out_at[mm] = {
+            "enabled": _bool_or(ss2.get("enabled"), dd.get("enabled", True)),
+            "tiles": int(round(_f(ss2.get("tiles"), float(dd.get("tiles", 16)), 1.0, 64.0))),
+            "size": int(round(_f(ss2.get("size"), float(dd.get("size", 1024)), 128.0, 4096.0))),
+            "uv": int(round(_f(ss2.get("uv"), float(dd.get("uv", 0)), 0.0, 3.0))),
+        }
+    out["alphaTile"] = out_at
     return out
 
 
@@ -576,10 +703,36 @@ def _preset_dir(car_id):
     return d
 
 
+def get_default_preset(car_id):
+    f = _preset_dir(car_id) / "_default.json"
+    try:
+        if f.is_file():
+            pid = json.loads(f.read_text(encoding="utf-8")).get("id")
+            if pid and (_preset_dir(car_id) / (pid + ".json")).is_file():
+                return pid
+    except Exception:
+        pass
+    return None
+
+
+def set_default_preset(car_id, preset_id):
+    d = _preset_dir(car_id)
+    f = d / "_default.json"
+    if preset_id:
+        if not (d / (preset_id + ".json")).is_file():
+            raise ValueError("存档不存在")
+        f.write_text(json.dumps({"id": preset_id}, ensure_ascii=False), encoding="utf-8")
+    elif f.exists():
+        f.unlink()
+    return preset_id or None
+
+
 def list_presets(car_id):
     d = _preset_dir(car_id)
     items = []
     for p in sorted(d.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+        if p.name.startswith("_"):
+            continue
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
             items.append({
@@ -628,6 +781,17 @@ def delete_preset(car_id, preset_id):
     p = _preset_dir(car_id) / (preset_id + ".json")
     if p.exists():
         p.unlink()
+        try:
+            if get_default_preset(car_id) is None:
+                pass
+        except Exception:
+            pass
+        try:
+            f = _preset_dir(car_id) / "_default.json"
+            if f.is_file() and json.loads(f.read_text(encoding="utf-8")).get("id") == preset_id:
+                f.unlink()
+        except Exception:
+            pass
         return True
     return False
 
@@ -694,6 +858,46 @@ def describe_config(m, cfg):
             gsegs.append("%s %s" % (glbl, str(gc[gk]).upper()))
     if gsegs:
         extras.append("玻璃颜色 " + " / ".join(gsegs))
+    # paint zones (only list non-primary zones / non-default types when changed)
+    try:
+        zones = (m.get("defaultConfig") or {}).get("paints") or {}
+        zones_now = cfg.get("paints") or {}
+        zsegs = []
+        for i, (zn, z0) in enumerate(zones.items()):
+            z = zones_now.get(zn) or {}
+            if i == 0:
+                if z.get("type") and z.get("type") != "metallic":
+                    zsegs.append("漆型 %s" % z.get("type"))
+            elif z.get("color") and z.get("color") != z0.get("color"):
+                zsegs.append("%s %s" % (zn, str(z.get("color")).upper()))
+            if z.get("clearcoat") is not None and abs(float(z.get("clearcoat", 0.85)) - 0.85) > 0.01:
+                pass
+        if zsegs:
+            extras.append("车漆 " + " / ".join(zsegs))
+        cc0 = (next(iter(zones_now.values()), {}) or {}).get("clearcoat", 0.85)
+        if abs(float(cc0) - 0.85) > 0.01:
+            extras.append("清漆强度 %.2f" % float(cc0))
+    except Exception:
+        pass
+    try:
+        lg = cfg.get("lights") or {}
+        if any((lg.get(k) or {}).get("redundant") for k in ("head", "tail")):
+            extras.append("车灯冗余兼容")
+        ug = cfg.get("underglow") or {}
+        if ug.get("installed"):
+            extras.append("底盘灯 %s%s" % (str(ug.get("color", "")).upper(), "（冗余）" if ug.get("redundant") else ""))
+        ex = cfg.get("exhaust") or {}
+        if ex.get("installed"):
+            extras.append("排气 %s%s" % (str(ex.get("color", "")).upper(), "（冗余）" if ex.get("redundant") else ""))
+        st = cfg.get("steer") or {}
+        if abs(float(st.get("angle") or 0)) > 0.05:
+            extras.append("前轮转向 %+.0f°" % float(st.get("angle") or 0))
+        at = cfg.get("alphaTile") or {}
+        on_at = [k for k, v in at.items() if v.get("enabled")]
+        if on_at:
+            extras.append("Alpha 预平铺 %d 项" % len(on_at))
+    except Exception:
+        pass
     accessories = scanner.build_accessories(m, cfg)
     return "；".join(labels + [a["label"] for a in accessories] + extras + [wheels])
 
@@ -701,6 +905,68 @@ def describe_config(m, cfg):
 # ---------------------------------------------------------------------------
 # Export plan
 # ---------------------------------------------------------------------------
+def _fixture_plan(m, cfg, front_opt, rear_opt, scene):
+    """Resolve light / underglow / exhaust fixture world matrices for preview & export."""
+    fx = m.get("fixtures") or {}
+    socks = {}
+    socks.update((front_opt or {}).get("sockets") or {})
+    socks.update((rear_opt or {}).get("sockets") or {})
+    lists, src = {}, {}
+    for k, names in scanner.FIXTURE_SOCKETS.items():
+        live = scanner._fixture_list(socks, names)
+        src[k] = "socket" if live else ((fx.get("source") or {}).get(k, "missing"))
+        lists[k] = live or list(fx.get(k) or [])
+    if not lists["backfire"]:
+        lists["backfire"] = list(lists["exhaust"])
+    lc = cfg.get("lights") or {}
+    head_red = bool((lc.get("head") or {}).get("redundant"))
+    tail_red = bool((lc.get("tail") or {}).get("redundant"))
+    ug = cfg.get("underglow") or {}
+    ex = cfg.get("exhaust") or {}
+    ug_red = bool(ug.get("redundant"))
+    ex_red = bool(ex.get("redundant"))
+
+    def _copy(lst):
+        return [{"name": e.get("name"), "matrix": list(e["matrix"])} for e in lst if e.get("matrix")]
+
+    def _adj(lst, adj, pos_limit, indep=False):
+        out = []
+        for e in lst:
+            if not e.get("matrix"):
+                continue
+            mt = scanner.transform3_matrix(e["matrix"], adj, pos_limit) if indep else scanner.adjust_mount_matrix(e["matrix"], adj, pos_limit)
+            out.append({"name": e.get("name"), "matrix": mt})
+        return out
+
+    head_items = _adj(lists["head"], lc.get("head"), 1500.0) if head_red else _copy(lists["head"])
+    tail_items = _adj(lists["tail"], lc.get("tail"), 1500.0) if tail_red else _copy(lists["tail"])
+    ug_items = _adj(lists["underglow"], ug, 2000.0, True) if ug_red else _copy(lists["underglow"])
+    ex_items = _adj(lists["exhaust"], ex, 2000.0, True) if ex_red else _copy(lists["exhaust"])
+    bf_items = _adj(lists["backfire"], ex, 2000.0, True) if ex_red else _copy(lists["backfire"])
+    sl = (scene or {}).get("lights") if isinstance(scene, dict) else {}
+    sl = sl if isinstance(sl, dict) else {}
+    return {
+        "head": head_items, "tail": tail_items, "reverse": _copy(lists["tail"]),
+        "underglow": ug_items, "exhaust": ex_items, "backfire": bf_items,
+        "sources": {"head": src["head"], "tail": src["tail"], "reverse": src["tail"],
+                    "underglow": src["underglow"], "exhaust": src["exhaust"]},
+        "steeringBone": fx.get("steeringBone"),
+        "bodyBbox": fx.get("bodyBbox"),
+        "lightState": {k: bool(sl.get(k)) for k in ("head", "tail", "reverse", "interior", "underglow")},
+        "lightColors": {"head": (lc.get("head") or {}).get("color", "#f4f7ff"),
+                        "tail": (lc.get("tail") or {}).get("color", "#ff2a1a"),
+                        "reverse": (lc.get("reverse") or {}).get("color", "#ffffff"),
+                        "interior": (lc.get("interior") or {}).get("color", "#ffd8a8")},
+        "underglowInfo": {"installed": bool(ug.get("installed")), "zones": ug.get("zones") or {},
+                          "zoneAdj": ug.get("zoneAdj") or {},
+                          "color": ug.get("color", "#19e3ff"), "brightness": float(ug.get("brightness", 1.0)),
+                          "redundant": ug_red, "source": src["underglow"]},
+        "exhaustInfo": {"installed": bool(ex.get("installed")), "color": ex.get("color", "#ff7a1a"),
+                        "redundant": ex_red, "source": src["exhaust"]},
+        "steerInfo": {"angle": float((cfg.get("steer") or {}).get("angle") or 0.0)},
+    }
+
+
 def build_plan(m, cfg, options, job_id, label):
     cfg = sanitize_config(m, cfg)
     ws = WORKSPACE
@@ -716,6 +982,15 @@ def build_plan(m, cfg, options, job_id, label):
 
     rear_sock = (_sel("rear_kit") or {}).get("sockets") or {}
     spoiler_opt = _sel("spoiler")
+    scene = (options or {}).get("scene") if isinstance((options or {}).get("scene"), dict) else {}
+    if scene.get("env") == "custom":
+        ef = os.path.basename(str(scene.get("envFile") or ""))
+        hp = (Path.home() / "Downloads" / ef) if ef else None
+        scene = dict(scene)
+        if hp is not None and hp.is_file():
+            scene["envPath"] = str(hp)
+    scene_lights = scene.get("lights") if isinstance(scene.get("lights"), dict) else {}
+    fixture_plan = _fixture_plan(m, cfg, _sel("front_kit"), _sel("rear_kit"), scene)
     for sid, oid in cfg["parts"].items():
         if oid == "__none__" or sid == "common_spoiler":
             continue  # universal spoiler is emitted via plan["accessories"] with its mount matrix
@@ -911,27 +1186,79 @@ def build_plan(m, cfg, options, job_id, label):
                 add_mat(mn)
 
     materials = {}
+    paint_cfg = cfg.get("paints") or {}
+    alpha_cfg = cfg.get("alphaTile") or {}
+    light_cols = fixture_plan["lightColors"]
     for mn in used_mats:
         spec = copy.deepcopy(m["materials"][mn])
         kind = spec.get("kind")
         src_files = spec.get("files", {})
         tex_files = {}
+        if kind == "paint":
+            pz = paint_cfg.get(mn)
+            if pz:
+                spec["paintColor"] = pz.get("color")
+                spec["paintColor2"] = pz.get("color2")
+                spec["paintType"] = pz.get("type") or "metallic"
+                spec["metallic"] = pz.get("metallic", spec.get("metallic", 0.72))
+                spec["roughness"] = pz.get("roughness", spec.get("roughness", 0.27))
+                spec["clearcoat"] = pz.get("clearcoat", spec.get("clearcoat", 0.85))
+                spec["clearcoatRoughness"] = pz.get("clearcoatRoughness", spec.get("clearcoatRoughness", 0.06))
+        alpha_tile = alpha_cfg.get(mn) if kind == "alpha" else None
         for slot_name in ("diffuse", "normal", "arm", "emissive", "mask"):
             rel = src_files.get(slot_name)
             if not rel:
                 continue
-            if slot_name == "emissive" and kind == "light" and src_files.get("mask"):
-                p, _mime = convert_derived(str(ws), str(TEX_CACHE), rel, "lightmask", src_files["mask"], maxsize=2048)
-                tex_files["emissive"] = p
+            if slot_name == "emissive" and kind == "light":
+                continue  # composed below from On_D * enabled mask channels
+            if slot_name == "mask" and kind == "light":
                 continue
             if slot_name == "mask" and kind == "glass":
                 gf = derive_glass(str(ws), str(TEX_CACHE), rel, spec.get("glassParams") or {}, maxsize=2048)
                 tex_files["glassTint"] = gf["tint"]
                 tex_files["glassAlpha"] = gf["alpha"]
                 continue
+            if kind == "alpha" and alpha_tile and alpha_tile.get("enabled") and slot_name in ("diffuse", "normal"):
+                tex_files[slot_name] = derive_alpha_tile(
+                    str(ws), str(TEX_CACHE), rel, alpha_tile.get("tiles", 4), alpha_tile.get("size", 1024),
+                    want_alpha=(slot_name == "diffuse"))
+                continue
             want_alpha = bool(kind == "alpha" and slot_name == "diffuse")
             p, _mime = convert_texture(str(ws), str(TEX_CACHE), rel, maxsize=2048, want_alpha=want_alpha, quality=92)
             tex_files[slot_name] = p
+        if kind == "alpha" and alpha_tile and alpha_tile.get("enabled"):
+            spec["alphaTile"] = alpha_tile
+            try:
+                uvc = int(alpha_tile.get("uv", 0))
+                spec.setdefault("uv", {})["diffuse"] = uvc
+                spec.setdefault("uv", {})["normal"] = uvc
+            except Exception:
+                pass
+        if kind == "light":
+            st = {"head": bool(scene_lights.get("head")), "tail": bool(scene_lights.get("tail")),
+                  "reverse": bool(scene_lights.get("reverse"))}
+            on_rel, mask_rel = src_files.get("emissive"), src_files.get("mask")
+            if any(st.values()) and on_rel and mask_rel:
+                try:
+                    tex_files["emissive"] = derive_light_emit(str(ws), str(TEX_CACHE), on_rel, mask_rel, st,
+                                                              light_cols, maxsize=1024)
+                    spec["emissiveStrength"] = 2.4
+                except Exception:
+                    spec["emissiveStrength"] = 0.0
+            else:
+                spec["emissiveStrength"] = 0.0
+        if kind == "detail" and spec.get("interiorEmissive"):
+            if scene_lights.get("interior"):
+                ie = spec["interiorEmissive"]
+                try:
+                    tex_files["emissive"] = derive_interior_emit(
+                        str(ws), str(TEX_CACHE), ie.get("diffuse"), ie.get("arm"),
+                        light_cols.get("interior", "#ffd8a8"), 1.0, maxsize=1024)
+                    spec["emissiveStrength"] = 2.4
+                except Exception:
+                    spec["emissiveStrength"] = 0.0
+            else:
+                spec["emissiveStrength"] = 0.0
         if kind == "carbon":
             if spec.get("carbonTextures"):
                 for key_c, rel_c in CARBON_SRC.items():
@@ -1023,8 +1350,16 @@ def build_plan(m, cfg, options, job_id, label):
         "wheelsMissingReason": None if wheel_plan else "该车未导出根骨架/轮位；可开启轮组冗余兼容模式手动指定轮位",
         "skeletonBones": m["skeleton"]["bones"],
         "materials": materials, "animations": anims,
+        "fixtures": fixture_plan,
+        "lights": {"colors": fixture_plan["lightColors"], "state": fixture_plan["lightState"]},
+        "underglow": fixture_plan["underglowInfo"],
+        "exhaust": fixture_plan["exhaustInfo"],
+        "steer": fixture_plan["steerInfo"],
+        "scene": scene,
         "options": {"lods": lods, "openBlender": bool((options or {}).get("openBlender", True)),
-                    "label": label or "", "includeLodMeta": True},
+                    "label": label or "", "includeLodMeta": True,
+                    "includeScene": bool((options or {}).get("includeScene", True)),
+                    "includeSteer": bool((options or {}).get("includeSteer", True))},
         "output": {"blend": str(blend_path), "geomDir": str(geom_dir), "dir": str(out_dir)},
         "summary": describe_config(m, cfg),
     }
@@ -1033,6 +1368,63 @@ def build_plan(m, cfg, options, job_id, label):
 # ---------------------------------------------------------------------------
 # Blender launcher
 # ---------------------------------------------------------------------------
+HDRI_DIR = Path(os.environ.get("NFS_HDRI_DIR") or (Path.home() / "Downloads"))
+
+
+def list_hdri_files():
+    out = []
+    try:
+        for p in sorted(HDRI_DIR.iterdir(), key=lambda x: x.name.lower()):
+            if p.is_file() and p.suffix.lower() in (".exr", ".hdr"):
+                out.append({"name": p.name, "size": p.stat().st_size})
+    except Exception:
+        pass
+    return out
+
+
+_HDRI_LOCK = threading.Lock()
+
+
+def hdri_preview_path(name):
+    name = os.path.basename(str(name or ""))
+    src = HDRI_DIR / name
+    if not name or src.suffix.lower() not in (".exr", ".hdr") or not src.is_file():
+        raise FileNotFoundError("未在下载文件夹找到环境贴图：%s" % name)
+    cache_dir = TEX_CACHE / "hdri"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha1(("%s|%d|%d" % (name, src.stat().st_size, int(src.stat().st_mtime))).encode("utf-8")).hexdigest()[:16]
+    out = cache_dir / (key + ".jpg")
+    if out.is_file() and out.stat().st_size > 1024:
+        return out
+    with _HDRI_LOCK:
+        if out.is_file() and out.stat().st_size > 1024:
+            return out
+        blender = find_blender()
+        if not blender:
+            raise RuntimeError("未找到 Blender，无法转换环境贴图预览")
+        code = (
+            "import bpy, sys\n"
+            "a = sys.argv[sys.argv.index('--') + 1:]\n"
+            "src, dst = a[0], a[1]\n"
+            "img = bpy.data.images.load(src)\n"
+            "w, h = img.size\n"
+            "if w > 2048:\n"
+            "    img.scale(2048, max(1, int(2048 * h / float(w))))\n"
+            "sc = bpy.context.scene\n"
+            "sc.view_settings.view_transform = 'AgX'\n"
+            "sc.render.image_settings.file_format = 'JPEG'\n"
+            "sc.render.image_settings.quality = 92\n"
+            "img.save_render(dst, scene=sc)\n"
+        )
+        tmp = out.with_suffix(".tmp.jpg")
+        r = subprocess.run([blender, "-b", "--factory-startup", "--python-expr", code, "--", str(src), str(tmp)],
+                           capture_output=True, timeout=120)
+        if r.returncode != 0 or not tmp.is_file():
+            raise RuntimeError("环境贴图转换失败")
+        os.replace(tmp, out)
+        return out
+
+
 def find_blender(preferred=None):
     candidates = []
     preferred = preferred or PREFERRED_BLENDER
@@ -1198,7 +1590,16 @@ class Handler(BaseHTTPRequestHandler):
                 car_id = qs.get("car", [""])[0]
                 if not get_manifest(car_id):
                     return self._json({"error": "未知车辆"}, 404)
-                return self._json({"presets": list_presets(car_id)})
+                return self._json({"presets": list_presets(car_id), "defaultId": get_default_preset(car_id)})
+            if path == "/api/hdri/list":
+                return self._json({"dir": str(HDRI_DIR), "files": list_hdri_files()})
+            if path == "/api/hdri/preview":
+                nm = qs.get("name", [""])[0]
+                try:
+                    out = hdri_preview_path(nm)
+                except Exception as e:
+                    return self._json({"error": str(e)}, 404)
+                return self._serve_file(Path(out), ctype="image/jpeg", cache=True)
             if path == "/api/export/status":
                 jid = qs.get("job", [""])[0]
                 with JOBS_LOCK:
@@ -1248,6 +1649,52 @@ class Handler(BaseHTTPRequestHandler):
                         out, mime = convert_derived(str(WORKSPACE), str(TEX_CACHE), rel, mode,
                                                     mask_rel if mask_rel else None, maxsize=maxsize)
                         return self._serve_file(Path(out), ctype=mime, cache=True)
+                if mode == "lightEmit":
+                    mask_rel = qs.get("m", [""])[0]
+                    mp = self._safe_ws_path(mask_rel) if mask_rel else None
+                    if not mp or not mp.is_file():
+                        return self._send(404, "mask not found", "text/plain")
+                    st_raw = qs.get("st", ["0,0,0"])[0].split(",")
+                    st = {"head": st_raw[0:1] == ["1"], "tail": st_raw[1:2] == ["1"], "reverse": st_raw[2:3] == ["1"]}
+                    cols = {}
+                    c_raw = qs.get("c", [""])[0]
+                    if c_raw:
+                        try:
+                            pad = "=" * (-len(c_raw) % 4)
+                            cols = json.loads(base64.urlsafe_b64decode((c_raw + pad).encode("ascii")).decode("utf-8"))
+                        except Exception:
+                            cols = {}
+                    out = derive_light_emit(str(WORKSPACE), str(TEX_CACHE), rel, mask_rel, st, cols,
+                                            maxsize=min(2048, max(256, maxsize)))
+                    if not out or not Path(out).is_file():
+                        return self._send(404, "no emit", "text/plain")
+                    return self._serve_file(Path(out), ctype="image/png", cache=True)
+                if mode == "intEmit":
+                    arm_rel = qs.get("m", [""])[0]
+                    mp = self._safe_ws_path(arm_rel) if arm_rel else None
+                    if not mp or not mp.is_file():
+                        return self._send(404, "arm not found", "text/plain")
+                    col = "#ffd8a8"; strength = 1.0
+                    c_raw = qs.get("c", [""])[0]
+                    if c_raw:
+                        try:
+                            pad = "=" * (-len(c_raw) % 4)
+                            cj = json.loads(base64.urlsafe_b64decode((c_raw + pad).encode("ascii")).decode("utf-8"))
+                            if isinstance(cj, dict):
+                                col = cj.get("color", col); strength = float(cj.get("strength", 1.0))
+                        except Exception:
+                            pass
+                    out = derive_interior_emit(str(WORKSPACE), str(TEX_CACHE), rel, arm_rel, col, strength,
+                                               maxsize=min(2048, max(256, maxsize)))
+                    return self._serve_file(Path(out), ctype="image/png", cache=True)
+                if mode == "alphaTile":
+                    try:
+                        tiles = int(float(qs.get("t", ["4"])[0]))
+                        tsize = int(float(qs.get("s", ["1024"])[0]))
+                    except Exception:
+                        tiles, tsize = 4, 1024
+                    out = derive_alpha_tile(str(WORKSPACE), str(TEX_CACHE), rel, tiles, tsize, want_alpha=want_alpha)
+                    return self._serve_file(Path(out), ctype="image/png", cache=True)
                 out, mime = convert_texture(str(WORKSPACE), str(TEX_CACHE), rel, maxsize=maxsize,
                                             want_alpha=want_alpha, quality=88)
                 return self._serve_file(Path(out), ctype=mime, cache=True)
@@ -1283,8 +1730,18 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"error": "未知动画"}, 404)
                 data = load_anim_overrides()
                 per = data.setdefault(car_id, {}) if isinstance(data.get(car_id), dict) else data.setdefault(car_id, {})
-                if body.get("reset") or body.get("perm") is None:
-                    per.pop(anim_id, None)
+                side = body.get("side") if body.get("side") in ("L", "R") else None
+                if body.get("reset"):
+                    if side:
+                        ent = per.get(anim_id) if isinstance(per.get(anim_id), dict) else None
+                        if ent and isinstance(ent.get("sides"), dict):
+                            ent["sides"].pop(side, None)
+                            if not ent["sides"]:
+                                ent.pop("sides", None)
+                            if not ent:
+                                per.pop(anim_id, None)
+                    else:
+                        per.pop(anim_id, None)
                     if not per:
                         data.pop(car_id, None)
                     save_anim_overrides(data)
@@ -1293,7 +1750,17 @@ class Handler(BaseHTTPRequestHandler):
                 valid = _valid_rot_override(body.get("perm"), body.get("signs"))
                 if not valid:
                     return self._json({"error": "轴映射参数无效"}, 400)
-                per[anim_id] = valid
+                if side:
+                    ent = per.get(anim_id) if isinstance(per.get(anim_id), dict) else {}
+                    ent.setdefault("sides", {})[side] = valid
+                    per[anim_id] = ent
+                else:
+                    old_ent = per.get(anim_id) if isinstance(per.get(anim_id), dict) else {}
+                    keep_sides = old_ent.get("sides") if isinstance(old_ent.get("sides"), dict) else {}
+                    ent = dict(valid)
+                    if keep_sides:
+                        ent["sides"] = keep_sides
+                    per[anim_id] = ent
                 save_anim_overrides(data)
                 apply_anim_overrides(car_id, m)
                 return self._json({"ok": True, "override": valid})
@@ -1301,6 +1768,15 @@ class Handler(BaseHTTPRequestHandler):
                 car_id = body.get("carId", "")
                 data = save_preset(car_id, body.get("name"), body.get("config"), body.get("id"))
                 return self._json({"ok": True, "preset": data})
+            if path == "/api/presets/default":
+                car_id = body.get("carId", "")
+                if not get_manifest(car_id):
+                    return self._json({"error": "未知车辆"}, 404)
+                try:
+                    did = set_default_preset(car_id, body.get("id") or None)
+                except ValueError as e:
+                    return self._json({"error": str(e)}, 404)
+                return self._json({"ok": True, "defaultId": did})
             if path == "/api/export":
                 car_id = body.get("carId", "")
                 m = get_manifest(car_id)

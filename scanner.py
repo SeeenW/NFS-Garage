@@ -863,7 +863,14 @@ def _part_record(path, stem, stat, kind, code, side, extra, group, dir_rel, work
 # Part .props.txt files carry a Sockets[] table: SocketName, BoneName, RelativeLocation (cm),
 # RelativeRotation (yaw/pitch/roll in degrees; some exports store the raw float bits as ints),
 # RelativeScale.  Vehicle axes: UE (X fwd, Y right, Z up) -> glTF (x fwd, y up, z lateral).
-SOCKET_KEEP = ("Spoiler", "License", "FrontLip", "HeadCenter", "Adornment_Front_Mid")
+SOCKET_KEEP = (
+    "Spoiler", "License", "FrontLip", "HeadCenter", "Adornment_Front_Mid", "TailCenter", "RoofLight",
+    "PS_FrontLight_L_01", "PS_FrontLight_R_01", "PS_RearLight_L_01", "PS_RearLight_R_01",
+    "PS_NitrogenLight_L", "PS_NitrogenLight_R", "TailPipe",
+    "PS_Jet_L_01", "PS_Jet_R_01", "PS_Jet_L_02", "PS_Jet_R_02",
+    "PS_Fire_L_01", "PS_Fire_R_01", "PS_Fire_L_02", "PS_Fire_R_02",
+    "PS_Flre_L_01", "PS_Flre_R_01", "PS_Flre_L_02", "PS_Flre_R_02",
+)
 _IDENT4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
 
 
@@ -1001,6 +1008,91 @@ def socket_local_matrix(sock):
 def resolve_socket_matrix(sock, bone_worlds):
     bw = (bone_worlds or {}).get(sock.get("bone") or "") or _IDENT4
     return {"bone": sock.get("bone") or "", "matrix": mat4_to_cols(mat4_mul(bw, socket_local_matrix(sock)))}
+
+
+# ---------------------------------------------------------------------------
+# Lights / underglow / exhaust fixtures & customisation defaults
+# ---------------------------------------------------------------------------
+FIXTURE_SOCKETS = {
+    "head": ("PS_FrontLight_L_01", "PS_FrontLight_R_01", "HeadCenter"),
+    "tail": ("PS_RearLight_L_01", "PS_RearLight_R_01", "TailCenter"),
+    "underglow": ("PS_NitrogenLight_L", "PS_NitrogenLight_R"),
+    "exhaust": ("TailPipe",),
+    "backfire": ("PS_Fire_L_01", "PS_Fire_R_01", "PS_Flre_L_01", "PS_Flre_R_01", "PS_Fire_L_02", "PS_Flre_R_02",
+                 "PS_Jet_L_01", "PS_Jet_R_01", "PS_Jet_L_02", "PS_Jet_R_02"),
+}
+
+
+def _anchor_cols(pos, scale=(1.0, 1.0, 1.0), quat=(0.0, 0.0, 0.0, 1.0)):
+    return mat4_to_cols(compose_trs([float(x) for x in pos], quat, [float(x) for x in scale]))
+
+
+def _fixture_list(sockets, names):
+    out = []
+    for nm in names:
+        e = (sockets or {}).get(nm)
+        if e and e.get("matrix"):
+            out.append({"name": nm, "bone": e.get("bone") or "", "matrix": list(e["matrix"])})
+    return out
+
+
+def geo_fixture_fallbacks(bbox):
+    """Geometry-derived anchors used when a car ships no light / exhaust sockets."""
+    mn, mx = bbox
+    cx, cy, cz = [(mn[i] + mx[i]) * 0.5 for i in range(3)]
+    sx, sy, sz = [mx[i] - mn[i] for i in range(3)]
+    hy = mn[1] + sy * 0.54
+    hz = max(0.42, sz * 0.31)
+    head = [
+        {"name": "FallbackFrontLight_L", "matrix": _anchor_cols([mx[0] - sx * 0.02, hy, -hz])},
+        {"name": "FallbackFrontLight_R", "matrix": _anchor_cols([mx[0] - sx * 0.02, hy, hz])},
+    ]
+    tail = [
+        {"name": "FallbackRearLight_L", "matrix": _anchor_cols([mn[0] + sx * 0.02, mn[1] + sy * 0.58, -hz])},
+        {"name": "FallbackRearLight_R", "matrix": _anchor_cols([mn[0] + sx * 0.02, mn[1] + sy * 0.58, hz])},
+    ]
+    under = [{"name": "FallbackUnderglow", "matrix": _anchor_cols([cx, mn[1] + sy * 0.08, cz])}]
+    exh = [
+        {"name": "FallbackExhaust_L", "matrix": _anchor_cols([mn[0] + sx * 0.015, mn[1] + sy * 0.22, -max(0.22, sz * 0.16)])},
+        {"name": "FallbackExhaust_R", "matrix": _anchor_cols([mn[0] + sx * 0.015, mn[1] + sy * 0.22, max(0.22, sz * 0.16)])},
+    ]
+    return {"head": head, "tail": tail, "underglow": under, "exhaust": exh}
+
+
+def _gltf_node_names(path):
+    try:
+        j = load_gltf(path)
+        return {n.get("name") for n in j.get("nodes", []) if n.get("name")}
+    except Exception:
+        return set()
+
+
+def normalize_transform3(src, default=None, pos_limit=2000.0, scale_lim=(0.2, 5.0)):
+    """Normalise manual transform with independent XYZ scale (lights / underglow / exhaust)."""
+    src = src if isinstance(src, dict) else {}
+    fb = default if isinstance(default, dict) else {}
+    out = {}
+    for k in ("dx", "dy", "dz"):
+        v = _safe_float(src.get(k), _safe_float(fb.get(k), 0.0))
+        out[k] = round(max(-pos_limit, min(pos_limit, v)), 1)
+    for k in ("rx", "ry", "rz"):
+        v = _safe_float(src.get(k), _safe_float(fb.get(k), 0.0))
+        out[k] = round(max(-180.0, min(180.0, v)), 2)
+    for k in ("sx", "sy", "sz", "scale"):
+        v = _safe_float(src.get(k), _safe_float(fb.get(k), 1.0))
+        out[k] = round(max(scale_lim[0], min(scale_lim[1], v)), 3)
+    return out
+
+
+def transform3_matrix(base_cols, adj, pos_limit=2000.0):
+    """Manual transform with independent XYZ scaling on top of a fixture matrix."""
+    t = normalize_transform3(adj, None, pos_limit)
+    pos, quat, sc = mat4_decompose_cols(base_cols)
+    dq = _euler_xyz_quat(t["rx"], t["ry"], t["rz"])
+    q = _qmul(dq, quat)
+    pos = [pos[0] + t["dx"] * 0.001, pos[1] + t["dy"] * 0.001, pos[2] + t["dz"] * 0.001]
+    sc = [sc[0] * t["sx"], sc[1] * t["sy"], sc[2] * t["sz"]]
+    return mat4_to_cols(compose_trs(pos, q, sc))
 
 
 def _gltf_buffers(j, path):
@@ -1575,6 +1667,20 @@ def _option_label(kind, code, name, group, is_stock, slot_code_set=None, code_re
     return "%s %s" % (klabel, code) if code else klabel
 
 
+def _door_sides_of(active_bones):
+    """Which door sides an animation drives -> {"L": [bones], "R": [bones]} (empty if none)."""
+    sides = {}
+    for bn in (active_bones or []):
+        low = (bn or "").lower()
+        if "door" not in low:
+            continue
+        if re.search(r"(?:^|_)l(?:_|\d|$)|left", low):
+            sides.setdefault("L", []).append(bn)
+        elif re.search(r"(?:^|_)r(?:_|\d|$)|right", low):
+            sides.setdefault("R", []).append(bn)
+    return sides
+
+
 def build_manifest(car, workspace=None):
     workspace = Path(workspace) if workspace else WORKSPACE
     car_id = car["id"]
@@ -2107,6 +2213,7 @@ def build_manifest(car, workspace=None):
                     "group": group, "frames": info["frames"], "fps": info["fps"],
                     "activeBones": info["activeBones"], "boneCount": info["boneCount"],
                     "compatible": info["compatible"],
+                    "doorSides": _door_sides_of(info["activeBones"]),
                 })
 
     collect_anims(main / "Animation", "car")
@@ -2131,6 +2238,7 @@ def build_manifest(car, workspace=None):
                 "group": "common", "frames": info["frames"], "fps": info["fps"],
                 "activeBones": info["activeBones"], "boneCount": info["boneCount"],
                 "compatible": True,
+                "doorSides": _door_sides_of(info["activeBones"]),
             })
 
     # Resolve animation conventions (absolute tracks / rotation handedness) once per car
@@ -2311,9 +2419,139 @@ def build_manifest(car, workspace=None):
         manual_defaults["enabled"] = not wheel_available
     manual_defaults = normalize_wheel_manual(manual_defaults)
 
+    # ---- fixtures: light / underglow / exhaust sockets + geometry fallbacks -----
+    _mats = materials
+    _paint_used_by = {}
+    for _r in records:
+        for _mn in _r.get("materials", []):
+            _sp = _mats.get(_mn) or {}
+            if _sp.get("kind") != "paint":
+                continue
+            _paint_used_by.setdefault(_mn, [])
+            _k = {"base": "车身", "front_kit": "前包围", "rear_kit": "后包围", "hood": "引擎盖"}.get(_r.get("kind"), _r.get("kind"))
+            if _k and _k not in _paint_used_by[_mn]:
+                _paint_used_by[_mn].append(_k)
+    _paint_all = [_mn for _mn in used_names if _mn in _paint_used_by]
+    _paint_zones = []
+    for _i, _mn in enumerate(_paint_all):
+        _sp = _mats.get(_mn) or {}
+        _col = default_paint if _i == 0 else (_sp.get("defaultPaintColor") or default_paint)
+        _paint_zones.append({
+            "name": _mn, "label": ("主车漆" if _i == 0 else "分区车漆 %d" % (_i + 1)),
+            "usedBy": _paint_used_by.get(_mn, []),
+            "defaultColor": _col.lower() if isinstance(_col, str) else default_paint,
+            "defaultColor2": "#ffffff",
+            "type": "metallic",
+            "metallic": round(float(_sp.get("metallic", 0.72)), 3),
+            "roughness": round(float(_sp.get("roughness", 0.27)), 3),
+            "clearcoat": round(float(_sp.get("clearcoat", 0.85)), 3),
+            "clearcoatRoughness": round(float(_sp.get("clearcoatRoughness", 0.06)), 3),
+        })
+    if not _paint_zones:
+        _paint_zones = [{"name": "paint", "label": "车漆", "usedBy": [], "defaultColor": default_paint,
+                         "defaultColor2": "#ffffff", "type": "metallic", "metallic": 0.72, "roughness": 0.27,
+                         "clearcoat": 0.85, "clearcoatRoughness": 0.06}]
+
+    # alpha-tile candidates: small repeating alpha textures (TEX_Alpha_01 / TEX_Details_Alpha_01 ...)
+    alpha_tile = []
+    for _mn in used_names:
+        _sp = _mats.get(_mn) or {}
+        if _sp.get("kind") != "alpha":
+            continue
+        _d = ((_sp.get("files") or {}).get("diffuse") or "").replace("\\", "/")
+        _base = os.path.basename(_d)
+        if re.search(r"(?:^|_)Alpha_\d+_D\.(png|tga|dds|jpg)$", _base, re.I):
+            alpha_tile.append({"mat": _mn, "diffuse": _d, "normal": ((_sp.get("files") or {}).get("normal") or ""),
+                               "uv": int(((_sp.get("uv") or {}).get("diffuse", 0)) or 0)})
+    _alpha_default = {t["mat"]: {"enabled": True, "tiles": 16, "size": 1024, "uv": int(t.get("uv", 0) or 0)} for t in alpha_tile}
+
+    # body bbox from stock base/front/rear for geometry fallbacks
+    _body_pts = []
+    for _r in records:
+        if _r.get("group") == "stock" and _r.get("kind") in ("base", "front_kit", "rear_kit"):
+            _body_pts.extend(gltf_world_points(workspace / _r["id"]))
+    if _body_pts:
+        _bb = [[min(p[i] for p in _body_pts) for i in range(3)], [max(p[i] for p in _body_pts) for i in range(3)]]
+    else:
+        _bb = [[-2.2, 0.0, -0.9], [2.2, 1.2, 0.9]]
+    _bb = [[round(v, 4) for v in _bb[0]], [round(v, 4) for v in _bb[1]]]
+    _geom_fb = geo_fixture_fallbacks(_bb)
+
+    _fsocks = (_front_stock or {}).get("sockets") or {}
+    _rsocks = (_rear_stock or {}).get("sockets") or {}
+    _all_socks = {}
+    _all_socks.update(_fsocks); _all_socks.update(_rsocks)
+    _fx_lists = {}
+    for _k, _names in FIXTURE_SOCKETS.items():
+        _fx_lists[_k] = _fixture_list(_all_socks, _names)
+    _fx_source = {
+        "head": "socket" if _fx_lists["head"] else "missing",
+        "tail": "socket" if _fx_lists["tail"] else "missing",
+        "reverse": "socket" if _fx_lists["tail"] else "missing",
+        "underglow": "socket" if _fx_lists["underglow"] else "missing",
+        "exhaust": "socket" if _fx_lists["exhaust"] else "missing",
+    }
+    # steering bone lives on the root / base skeleton (skinned meshes carry it too)
+    _steer_bone = None
+    for _r in records:
+        if _r.get("group") == "stock" and _r.get("kind") in ("root", "base", "interior"):
+            if "ANC_SteeringWheel_00" in _gltf_node_names(workspace / _r["id"]):
+                _steer_bone = "ANC_SteeringWheel_00"
+                break
+    fixtures = {
+        "steeringBone": _steer_bone,
+        "source": _fx_source,
+        "head": _fx_lists["head"] or _geom_fb["head"],
+        "tail": _fx_lists["tail"] or _geom_fb["tail"],
+        "reverse": _fx_lists["tail"] or _geom_fb["tail"],
+        "underglow": _fx_lists["underglow"] or _geom_fb["underglow"],
+        "exhaust": _fx_lists["exhaust"] or _geom_fb["exhaust"],
+        "backfire": _fx_lists["backfire"] or [],
+        "socketLists": _fx_lists,
+        "fallback": _geom_fb,
+        "bodyBbox": {"min": _bb[0], "max": _bb[1]},
+    }
+    mount_status.update({
+        "head": _fx_source["head"], "tail": _fx_source["tail"], "reverse": _fx_source["reverse"],
+        "underglow": _fx_source["underglow"], "exhaust": _fx_source["exhaust"],
+        "steering": bool(_steer_bone),
+    })
+
+    _light_adj = normalize_mount_adj({}, 1500.0)
+    _default_paints = {}
+    for _z in _paint_zones:
+        _default_paints[_z["name"]] = {
+            "color": _z["defaultColor"], "color2": "#ffffff", "type": _z["type"],
+            "metallic": _z["metallic"], "roughness": _z["roughness"],
+            "clearcoat": _z["clearcoat"], "clearcoatRoughness": _z["clearcoatRoughness"],
+        }
+
     default_config = {
         "parts": parts_default,
         "paint": default_paint,
+        "paints": _default_paints,
+        "lights": {
+            "head": {"color": "#f4f7ff", "redundant": _fx_source["head"] == "missing", **_light_adj},
+            "tail": {"color": "#ff2a1a", "redundant": _fx_source["tail"] == "missing", **_light_adj},
+            "reverse": {"color": "#ffffff"},
+            "interior": {"color": "#ffd8a8"},
+        },
+        "underglow": {
+            "installed": False, "zones": {"front": True, "rear": True, "left": True, "right": True},
+            "color": "#19e3ff", "brightness": 1.0, "redundant": _fx_source["underglow"] == "missing",
+            "dx": 0.0, "dy": 0.0, "dz": 0.0, "rx": 0.0, "ry": 0.0, "rz": 0.0,
+            "sx": 1.0, "sy": 1.0, "sz": 1.0,
+            "zoneAdj": {z: {"dx": 0.0, "dy": 0.0, "dz": 0.0, "rx": 0.0, "ry": 0.0, "rz": 0.0,
+                            "sx": 1.0, "sy": 1.0, "sz": 1.0} for z in ("front", "rear", "left", "right")},
+        },
+        "exhaust": {
+            "installed": _fx_source["exhaust"] == "socket",
+            "color": "#ff7a1a", "redundant": _fx_source["exhaust"] == "missing",
+            "dx": 0.0, "dy": 0.0, "dz": 0.0, "rx": 0.0, "ry": 0.0, "rz": 0.0,
+            "sx": 1.0, "sy": 1.0, "sz": 1.0,
+        },
+        "steer": {"angle": 0.0},
+        "alphaTile": _alpha_default,
         "plates": {"model": default_plate, "texture": None, "front": False, "rear": False,
                    "redundant": bool(_lic_src == "missing" or _fp_src == "missing"),
                    "frontAdj": normalize_mount_adj({}, 500.0),
@@ -2347,9 +2585,12 @@ def build_manifest(car, workspace=None):
         "car": {
             "id": car_id, "name": car["name"], "folder": car["folder"], "rootRel": car["rootRel"],
             "mainRel": car["mainRel"], "fullStockRel": car["fullStockRel"], "preview": file_url(car["preview"]) if car["preview"] else None,
-            "defaultPaintColor": default_paint, "paintMaterials": [p[0] for p in paint_mats],
+            "defaultPaintColor": default_paint, "paintMaterials": [z["name"] for z in _paint_zones],
             "icon": car["folder"][:1].upper(), "paintHint": car["paintHint"],
         },
+        "paintZones": _paint_zones,
+        "alphaTileMats": alpha_tile,
+        "fixtures": fixtures,
         "slots": slots,
         "kits": kits,
         "wheels": {

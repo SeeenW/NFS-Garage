@@ -93,6 +93,9 @@
             <button class="view-btn icon" id="btnResetView" title="重置镜头">
               <svg viewBox="0 0 24 24" width="16" height="16"><circle cx="12" cy="12" r="7" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="2" fill="currentColor"/></svg>
             </button>
+            <span class="view-sep"></span>
+            <button class="view-btn" id="btnSceneSettings" title="打开场景与灯光设置面板">场景设置</button>
+            <button class="view-btn" id="btnPhotoMode" title="进入拍照模式">拍照</button>
           </div>
         </div>
 
@@ -109,7 +112,7 @@
           <select id="animSpeed" class="anim-speed" title="播放速度">
             <option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option>
           </select>
-          <label class="anim-loop" title="循环播放"><input type="checkbox" id="animLoop" checked /><span>循环</span></label>
+          <label class="anim-loop" title="循环播放（取消勾选则播完即停）"><input type="checkbox" id="animLoop" /><span>循环</span></label>
           <button class="anim-tune-btn" id="animTuneBtn" title="动画旋转轴修正（可保存并随 Blender 导出）">轴修正</button>
         </div>
 
@@ -135,7 +138,8 @@
             <button class="tune-btn" data-tune-swap="12">Y ↔ Z</button>
             <button class="tune-btn" data-tune-swap="02">X ↔ Z</button>
           </div>
-          <div class="tune-note">X=车长方向、Y=上下、Z=左右。每次点击立即保存，预览与 Blender 导出都使用当前映射；修改自动按当前车型和动画记忆。</div>
+          <div id="tuneSides" class="tune-sides" hidden></div>
+          <div class="tune-note">X=车长方向、Y=上下、Z=左右。每次点击立即保存，预览与 Blender 导出都使用当前映射；修改自动按当前车型和动画记忆。检测到动画控制的车门骨骼（名字含 door）时，会在下方为左 / 右侧车门分别提供一套独立修正。</div>
         </div>
 
         <div class="stage-bottom">
@@ -152,6 +156,11 @@
           <span class="badge-paint" id="badgePaint"></span>
           <span id="badgeText">—</span>
         </div>
+
+        <div class="float-panel scene-panel" id="scenePanel" hidden></div>
+        <div class="float-panel photo-panel" id="photoPanel" hidden></div>
+        <div class="photo-vignette" id="photoVignette" hidden></div>
+        <div class="photo-hint" id="photoHint" hidden>WASD 移动 · Q/E 升降 · 左键旋转场景 · 右键旋转镜头 · 滚轮调整焦距</div>
       </div>
       <div class="build-strip" id="buildStrip"></div>
     </main>

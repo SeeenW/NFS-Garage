@@ -541,6 +541,10 @@ def resolve_material(name, index, mat_path, props_path, car_id):
         if emissive and mask_tex and ws_:
             # Combined emissive = ExtraColor (On_D) * LightMask.R, cached as a small helper texture
             maps["emissive"] = _derived_ref(ws_, emissive, "lightmask", mask_tex, size=1024)
+            # Raw channel inputs for per-region light control (head=R, tail=G, reverse=B)
+            maps["lightOn"] = _tex_ref(ws_, emissive)
+            maps["lightMask"] = _tex_ref(ws_, mask_tex)
+            spec["lightChannels"] = {"head": "R", "tail": "G", "reverse": "B"}
         spec.update({
             "baseColor": [0.85, 0.86, 0.9], "metallic": 0.0, "roughness": 0.2,
             "emissive": [1.0, 0.95, 0.86], "emissiveStrength": 1.6, "alphaMode": "OPAQUE",
@@ -574,6 +578,9 @@ def resolve_material(name, index, mat_path, props_path, car_id):
             "baseColor": [1.0, 1.0, 1.0], "metallic": round(metallic, 3), "roughness": round(roughness, 3),
             "alphaMode": "MASK", "alphaTest": 0.35, "doubleSided": True, "opacity": 1.0,
         })
+        _bd = os.path.basename(diffuse or "")
+        if re.search(r"(?:^|_)Alpha_\d+_D\.(png|tga|dds|jpg)$", _bd, re.I):
+            spec["alphaTileCandidate"] = True
     elif kind == "wheel":
         ln = name.lower()
         is_tyre = any(t in ln for t in ("tyre", "tire")) and not any(t in ln for t in ("hub", "brake", "disk"))
@@ -595,6 +602,13 @@ def resolve_material(name, index, mat_path, props_path, car_id):
             "metallic": 1.0 if arm else 0.25, "roughness": 1.0 if arm else 0.55,
             "alphaMode": "OPAQUE", "doubleSided": False, "useArm": bool(arm),
         })
+        # Interior ambient light: reuses TEX_Details_INT_D as emissive colour with the R channel
+        # of TEX_Details_INT_ARM as the lit mask (no extra light fixtures needed).
+        if diffuse and arm and index is not None:
+            b_d = os.path.basename(diffuse).lower()
+            b_a = os.path.basename(arm).lower()
+            if "details_int_d" in b_d or "details_int_arm" in b_a or ("interior" in (name or "").lower() and "int" in b_d):
+                spec["interiorEmissive"] = {"diffuse": diffuse, "arm": arm}
     spec["source"]["diffuse"] = diffuse
     spec["source"]["normal"] = normal
     spec["source"]["arm"] = arm
@@ -922,3 +936,172 @@ def derive_glass(workspace, cache_dir, mask_rel, params, maxsize=1024, colors=No
 def _hex_rgb255(h):
     h = str(h).strip().lstrip("#")
     return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+# ---------------------------------------------------------------------------
+# Light / interior emissive compositing and alpha pre-tiling
+# ---------------------------------------------------------------------------
+def _solid_rgb(size, rgb):
+    return Image.new("RGB", size, tuple(int(max(0, min(255, round(v)))) for v in rgb))
+
+
+def derive_light_emit(workspace, cache_dir, on_rel, mask_rel, state, colors=None, maxsize=1024):
+    """Compose a single emissive map from TEX_Light_On_D * TEX_Light_Mask channels.
+
+    state: dict/3-tuple with weights/booleans for head(R) / tail(G) / reverse(B).
+    colors: sRGB hex per channel (e.g. {"head": "#ffffff", "tail": "#ff2a1a", "reverse": "#ffffff"}).
+    """
+    on_rel = (on_rel or "").replace("\\", "/")
+    mask_rel = (mask_rel or "").replace("\\", "/")
+    st = state if isinstance(state, dict) else {}
+    sh = 1.0 if st.get("head") else 0.0
+    st_ = 1.0 if st.get("tail") else 0.0
+    sr = 1.0 if st.get("reverse") else 0.0
+    cols = {}
+    for k, fb in (("head", "#ffffff"), ("tail", "#ff2a1a"), ("reverse", "#ffffff")):
+        v = (colors or {}).get(k) if isinstance(colors, dict) else None
+        cols[k] = _hex_rgb255(v) if isinstance(v, str) and _GLASS_HEX_RE.match(v.strip()) else _hex_rgb255(fb)
+    if not (sh or st_ or sr):
+        return None
+    try:
+        mt_on = int(os.path.getmtime(os.path.join(workspace, on_rel)))
+    except OSError:
+        mt_on = 0
+    try:
+        mt_mk = int(os.path.getmtime(os.path.join(workspace, mask_rel)))
+    except OSError:
+        mt_mk = 0
+    raw = json.dumps({"h": sh, "t": st_, "r": sr, "c": cols}, sort_keys=True, separators=(",", ":"))
+    key = hashlib.sha1(("lightemit|%s|%d|%s|%d|%d|%s" % (on_rel, mt_on, mask_rel, mt_mk, maxsize, raw)).encode("utf-8")).hexdigest()[:20]
+    os.makedirs(cache_dir, exist_ok=True)
+    out_png = os.path.join(cache_dir, key + "_emit.png")
+    if os.path.exists(out_png):
+        return out_png
+    with _cache_lock:
+        if os.path.exists(out_png):
+            return out_png
+        try:
+            on = Image.open(os.path.join(workspace, on_rel)).convert("RGB")
+            mk = Image.open(os.path.join(workspace, mask_rel)).convert("RGB")
+            if on.size != mk.size:
+                mk = mk.resize(on.size, Image.LANCZOS)
+            if max(on.size) > maxsize:
+                sc = maxsize / float(max(on.size))
+                sz = (max(1, int(on.width * sc)), max(1, int(on.height * sc)))
+                on = on.resize(sz, Image.LANCZOS)
+                mk = mk.resize(sz, Image.LANCZOS)
+            out = Image.new("RGB", on.size, (0, 0, 0))
+            for idx, (weight, cn) in enumerate(((sh, "head"), (st_, "tail"), (sr, "reverse"))):
+                if not weight:
+                    continue
+                chan = mk.split()[idx]
+                m_rgb = Image.merge("RGB", (chan, chan, chan))
+                part = ImageChops.multiply(on, m_rgb)
+                part = ImageChops.multiply(part, _solid_rgb(on.size, cols[cn]))
+                out = ImageChops.add(out, part)
+            tmp = out_png + ".tmp.png"
+            out.save(tmp, "PNG", optimize=True)
+            os.replace(tmp, out_png)
+            return out_png
+        except Exception:
+            Image.new("RGB", (64, 64), (0, 0, 0)).save(out_png, "PNG")
+            return out_png
+
+
+def derive_interior_emit(workspace, cache_dir, diffuse_rel, arm_rel, color="#ffd8a8", strength=1.0, maxsize=1024):
+    """Interior ambient light: TEX_Details_INT_D * ARM.R channel tinted by ``color``."""
+    diffuse_rel = (diffuse_rel or "").replace("\\", "/")
+    arm_rel = (arm_rel or "").replace("\\", "/")
+    rgb = _hex_rgb255(color) if isinstance(color, str) and _GLASS_HEX_RE.match(color.strip()) else _hex_rgb255("#ffd8a8")
+    k = max(0.0, min(2.0, float(strength or 1.0)))
+    rgb = [min(255, v * k) for v in rgb]
+    try:
+        mt_d = int(os.path.getmtime(os.path.join(workspace, diffuse_rel)))
+    except OSError:
+        mt_d = 0
+    try:
+        mt_a = int(os.path.getmtime(os.path.join(workspace, arm_rel)))
+    except OSError:
+        mt_a = 0
+    raw = json.dumps({"c": [round(v, 1) for v in rgb], "s": maxsize}, sort_keys=True)
+    key = hashlib.sha1(("intemit|%s|%d|%s|%d|%s" % (diffuse_rel, mt_d, arm_rel, mt_a, raw)).encode("utf-8")).hexdigest()[:20]
+    os.makedirs(cache_dir, exist_ok=True)
+    out_png = os.path.join(cache_dir, key + "_int.png")
+    if os.path.exists(out_png):
+        return out_png
+    with _cache_lock:
+        if os.path.exists(out_png):
+            return out_png
+        try:
+            diff = Image.open(os.path.join(workspace, diffuse_rel)).convert("RGB")
+            arm = Image.open(os.path.join(workspace, arm_rel)).convert("RGB")
+            if arm.size != diff.size:
+                arm = arm.resize(diff.size, Image.LANCZOS)
+            if max(diff.size) > maxsize:
+                sc = maxsize / float(max(diff.size))
+                sz = (max(1, int(diff.width * sc)), max(1, int(diff.height * sc)))
+                diff = diff.resize(sz, Image.LANCZOS)
+                arm = arm.resize(sz, Image.LANCZOS)
+            r = arm.split()[0]
+            out = ImageChops.multiply(diff, Image.merge("RGB", (r, r, r)))
+            out = ImageChops.multiply(out, _solid_rgb(diff.size, rgb))
+            tmp = out_png + ".tmp.png"
+            out.save(tmp, "PNG", optimize=True)
+            os.replace(tmp, out_png)
+            return out_png
+        except Exception:
+            Image.new("RGB", (64, 64), (0, 0, 0)).save(out_png, "PNG")
+            return out_png
+
+
+def derive_alpha_tile(workspace, cache_dir, rel, tiles=16, size=1024, want_alpha=False):
+    """Pre-tile a small repeating alpha texture (diffuse RGBA or normal RGB) into one sheet.
+
+    The output is ``tiles x tiles`` repetitions resized to ``size`` px, so UV 0..1 maps the
+    whole tiled sheet (preview + Blender export use the same baked file).
+    """
+    rel = (rel or "").replace("\\", "/")
+    try:
+        tiles = max(1, min(64, int(round(float(tiles or 1)))))
+    except Exception:
+        tiles = 1
+    try:
+        size = max(64, min(4096, int(round(float(size or 1024)))))
+    except Exception:
+        size = 1024
+    try:
+        mt = int(os.path.getmtime(os.path.join(workspace, rel)))
+    except OSError:
+        mt = 0
+    key = hashlib.sha1(("alphatile4|%s|%d|%d|%d|%d" % (rel, mt, tiles, size, 1 if want_alpha else 0)).encode("utf-8")).hexdigest()[:20]
+    os.makedirs(cache_dir, exist_ok=True)
+    out_png = os.path.join(cache_dir, key + "_tile.png")
+    if os.path.exists(out_png):
+        return out_png
+    with _cache_lock:
+        if os.path.exists(out_png):
+            return out_png
+        try:
+            im = Image.open(os.path.join(workspace, rel))
+            im.load()
+            im = im.convert("RGBA" if want_alpha else "RGB")
+            # square sheet; each cell gets one tile (preserve aspect if source is non-square)
+            cell = max(1, size // tiles)
+            tw, th = max(1, int(round(cell * im.width / float(max(1, im.height))))), cell
+            tile = im.resize((tw, th), Image.LANCZOS)
+            out = Image.new("RGBA" if want_alpha else "RGB", (size, size), (0, 0, 0, 0) if want_alpha else (128, 128, 255))
+            for ty in range(tiles):
+                for tx in range(tiles):
+                    ox = int(round(tx * size / float(tiles)))
+                    oy = int(round(ty * size / float(tiles)))
+                    if want_alpha:
+                        out.paste(tile, (ox, oy))
+                    else:
+                        out.paste(tile, (ox, oy))
+            tmp = out_png + ".tmp.png"
+            out.save(tmp, "PNG", optimize=True)
+            os.replace(tmp, out_png)
+            return out_png
+        except Exception:
+            Image.new("RGBA" if want_alpha else "RGB", (64, 64), (120, 120, 120, 255) if want_alpha else (128, 128, 255)).save(out_png, "PNG")
+            return out_png

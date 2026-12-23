@@ -326,16 +326,66 @@ def build_material(name, spec):
     base4 = (base[0], base[1], base[2], 1.0)
 
     if kind == "paint":
-        lin = hex_to_linear(PAINT_COLOR)
-        set_in(b, "Base Color", (lin[0], lin[1], lin[2], 1.0))
-        set_in(b, "Metallic", float(spec.get("metallic", 0.72)))
-        set_in(b, "Roughness", float(spec.get("roughness", 0.27)))
-        set_in(b, ["Coat Weight", "Clearcoat"], float(spec.get("clearcoat", 0.85)))
+        # Multi-zone paints: every paint material carries its own colour, paint type, secondary
+        # colour (pearl / chameleon) and clearcoat strength from the config.
+        pcolor = spec.get("paintColor") or PAINT_COLOR
+        ptype = spec.get("paintType") or "metallic"
+        lin = hex_to_linear(pcolor)
+        lin2 = hex_to_linear(spec.get("paintColor2") or "#ffffff")
+        metallic = float(spec.get("metallic", 0.72))
+        roughness = float(spec.get("roughness", 0.27))
+        clearcoat = float(spec.get("clearcoat", 0.85))
+        if ptype == "solid":
+            metallic = min(metallic, 0.12); roughness = max(roughness, 0.38); clearcoat = min(clearcoat, 0.5)
+        elif ptype == "pearl":
+            metallic = min(metallic, 0.5); roughness = 0.24
+        elif ptype == "matte":
+            metallic = 0.04; roughness = max(0.62, roughness); clearcoat = 0.0
+        elif ptype == "chameleon":
+            metallic = max(0.75, metallic); roughness = 0.2
+        if ptype in ("pearl", "chameleon"):
+            lw = nodes.new("ShaderNodeLayerWeight")
+            lw.inputs["Blend"].default_value = 0.35 if ptype == "pearl" else 0.5
+            mix = nodes.new("ShaderNodeMix")
+            mix.data_type = "RGBA"
+            try:
+                mix.inputs[0].default_value = 0.55 if ptype == "pearl" else 0.75
+                # RGBA sockets A=6, B=7 (Factor is input 0)
+                mix.inputs[6].default_value = (lin[0], lin[1], lin[2], 1.0)
+                mix.inputs[7].default_value = (lin2[0], lin2[1], lin2[2], 1.0)
+                try:
+                    links.new(lw.outputs["Fresnel"], mix.inputs[0])
+                except Exception:
+                    pass
+                links.new(mix.outputs[2], b.inputs["Base Color"])
+            except Exception:
+                set_in(b, "Base Color", (lin[0], lin[1], lin[2], 1.0))
+            # subtle sheen to reinforce the second colour at grazing angles
+            for cand in ("Sheen Weight", "Sheen"):
+                try:
+                    b.inputs[cand].default_value = 1.0 if ptype == "pearl" else 0.4
+                    break
+                except Exception:
+                    pass
+            for cand in ("Sheen Tint",):
+                try:
+                    b.inputs[cand].default_value = (lin2[0], lin2[1], lin2[2], 1.0)
+                except Exception:
+                    pass
+        else:
+            set_in(b, "Base Color", (lin[0], lin[1], lin[2], 1.0))
+        set_in(b, "Metallic", metallic)
+        set_in(b, "Roughness", roughness)
+        set_in(b, ["Coat Weight", "Clearcoat"], clearcoat)
         set_in(b, ["Coat Roughness", "Clearcoat Roughness"], float(spec.get("clearcoatRoughness", 0.06)))
         set_in(b, "IOR", 1.5)
         mat.diffuse_color = (lin[0], lin[1], lin[2], 1.0)
-        mat.metallic = 0.7
-        mat.roughness = 0.28
+        mat.metallic = metallic
+        mat.roughness = roughness
+        mat["paint_color"] = str(pcolor)
+        mat["paint_type"] = str(ptype)
+        if ptype in ("pearl", "chameleon"):
+            mat["paint_color2"] = str(spec.get("paintColor2") or "#ffffff")
         return mat
 
     if kind == "glass":
@@ -432,6 +482,15 @@ def build_material(name, spec):
             set_in(b, "Alpha", 0.0)
         set_in(b, "Metallic", float(spec.get("metallic", 0.1)))
         set_in(b, "Roughness", float(spec.get("roughness", 0.55)))
+        # Alpha sheets can also carry a pre-tiled normal map (TEX_Alpha_xx_N etc.)
+        an = tex_node("normal", non_color=True, label="Alpha normal (pre-tiled)")
+        if an:
+            nm = nodes.new("ShaderNodeNormalMap")
+            nm.inputs["Strength"].default_value = 0.85
+            links.new(an.outputs["Color"], nm.inputs["Color"])
+            links.new(nm.outputs["Normal"], b.inputs["Normal"])
+        if spec.get("alphaTile"):
+            mat["alpha_tile"] = "%sx%s @%spx" % (spec["alphaTile"].get("tiles"), spec["alphaTile"].get("tiles"), spec["alphaTile"].get("size"))
         mat.use_backface_culling = False
         try:
             mat.surface_render_method = "DITHERED"
@@ -487,6 +546,11 @@ def build_material(name, spec):
     if not (arm and spec.get("useArm", True) and wire_arm(arm)):
         set_in(b, "Metallic", float(spec.get("metallic", 0.3)))
         set_in(b, "Roughness", float(spec.get("roughness", 0.5)))
+    if files.get("emissive"):
+        ie = tex_node("emissive", label="Interior emission (Details_D x ARM.R)")
+        if ie:
+            links.new(ie.outputs["Color"], b.inputs["Emission Color"])
+            set_in(b, "Emission Strength", float(spec.get("emissiveStrength", 2.4)))
     mat.diffuse_color = (base[0], base[1], base[2], 1.0)
     mat.metallic = float(spec.get("metallic", 0.3))
     mat.roughness = float(spec.get("roughness", 0.5))
@@ -800,6 +864,13 @@ def build_actions(rig, plan, workspace):
         if sorted(rot_perm) != [0, 1, 2] or len(rot_signs) != 3:
             rot_perm, rot_signs = [0, 2, 1], ([1, 1, 1] if flip_rot else [-1, -1, -1])
         abs_bones = set(a.get("absoluteBones", []) or [])
+        # per-side door axis fixes (same data as preview): doorSides + sideFixes
+        side_fixes = a.get("sideFixes") if isinstance(a.get("sideFixes"), dict) else {}
+        door_sides = a.get("doorSides") if isinstance(a.get("doorSides"), dict) else {}
+        side_of_bone = {}
+        for sk in ("L", "R"):
+            for bn_ in (door_sides.get(sk) or []):
+                side_of_bone[bn_] = sk
         # detect active bones
         active = []
         for bi in range(nb):
@@ -845,7 +916,11 @@ def build_actions(rig, plan, workspace):
                     break
                 pos = struct.unpack("<3f", k[:12])
                 quat = struct.unpack("<4f", k[12:28])
-                pb.matrix_basis = psa_key_to_basis(rlocal, rnode, pos, quat, is_abs, rot_perm, rot_signs)
+                bn_perm, bn_signs = rot_perm, rot_signs
+                sf = side_fixes.get(side_of_bone.get(bn, "")) if side_of_bone.get(bn) else None
+                if isinstance(sf, dict) and sorted(sf.get("perm") or []) == [0, 1, 2] and len(sf.get("signs") or []) == 3:
+                    bn_perm, bn_signs = list(sf["perm"]), list(sf["signs"])
+                pb.matrix_basis = psa_key_to_basis(rlocal, rnode, pos, quat, is_abs, bn_perm, bn_signs)
                 pb.keyframe_insert(data_path="location", frame=fi, group=pb.name)
                 pb.keyframe_insert(data_path="rotation_quaternion", frame=fi, group=pb.name)
         for fc in iter_fcurves(act):
@@ -1174,7 +1249,8 @@ def build(plan, blend_path):
 
     # --- camera / lights / world -------------------------------------------
     log(86, "布置展示灯光与相机…")
-    setup_stage(scene, lod0_all)
+    setup_stage(scene, lod0_all, plan)
+    apply_export_steer(plan, rig, wheel_objs)
 
     # --- metadata, README, save --------------------------------------------
     info = [
@@ -1231,9 +1307,20 @@ def build(plan, blend_path):
     except Exception as e:
         print("[garage] material cleanup warning:", e, flush=True)
     try:
-        bpy.ops.file.pack_all()
+        # Material textures are packed as they are loaded (get_image -> img.pack()).
+        # Pack only small unpacked images here; keep huge custom HDRI/EXR environments external so the .blend opens fast.
+        for img in bpy.data.images:
+            try:
+                if img.packed_file or img.source != "FILE" or not img.filepath:
+                    continue
+                if img.filepath.lower().endswith((".exr", ".hdr")):
+                    continue
+                if img.size[0] and img.size[0] * img.size[1] <= 4096 * 4096:
+                    img.pack()
+            except Exception:
+                pass
     except Exception as e:
-        print("[garage] pack_all warning:", e, flush=True)
+        print("[garage] pack warning:", e, flush=True)
     os.makedirs(os.path.dirname(blend_path), exist_ok=True)
     bpy.ops.wm.save_as_mainfile(filepath=str(blend_path), compress=True, relative_remap=True)
 
@@ -1254,7 +1341,7 @@ def build(plan, blend_path):
     return result
 
 
-def setup_stage(scene, objs):
+def setup_stage(scene, objs, plan=None):
     # compute bounds
     mn = Vector((1e9, 1e9, 1e9))
     mx = Vector((-1e9, -1e9, -1e9))
@@ -1353,6 +1440,330 @@ def setup_stage(scene, objs):
         scene.render.film_transparent = False
     except Exception:
         pass
+    if plan and plan.get("options", {}).get("includeScene", True):
+        try:
+            apply_scene_from_plan(scene, plan, center, radius, mn)
+        except Exception as e:
+            print("[garage] scene export warning:", e, flush=True)
+            traceback.print_exc()
+
+
+ENV_SHELLS_BL = {
+    "dark": {"top": "#0b0f16", "bottom": "#1a2230", "ground": "#0b0d11", "ground_rough": 0.62, "metal": 0.3, "world": 0.55},
+    "dawn": {"top": "#1b2740", "bottom": "#d98e63", "ground": "#1a1412", "ground_rough": 0.55, "metal": 0.25, "world": 0.55},
+    "day": {"top": "#5f83ab", "bottom": "#e6eef5", "ground": "#9aa3ad", "ground_rough": 0.7, "metal": 0.15, "world": 0.9},
+    "dusk": {"top": "#2a1a35", "bottom": "#d86a4a", "ground": "#1c1418", "ground_rough": 0.55, "metal": 0.25, "world": 0.58},
+    "midnight": {"top": "#04060c", "bottom": "#131c32", "ground": "#05070a", "ground_rough": 0.4, "metal": 0.35, "world": 0.35},
+}
+
+
+def apply_export_steer(plan, rig, wheel_objs):
+    """Apply front wheel steering (+ steering-wheel bone) when includeSteer is enabled."""
+    opts = plan.get("options") or {}
+    if not opts.get("includeSteer", True):
+        return
+    angle = float((plan.get("steer") or {}).get("angle") or 0.0)
+    if abs(angle) < 0.05:
+        return
+    rad = math.radians(angle)
+    bpy.context.view_layer.update()
+    # front wheels rotate around the vehicle vertical axis (Blender +Z) at each wheel centre
+    for o in wheel_objs or []:
+        if not o.name.startswith(("FL_", "FR_")):
+            continue
+        ctr = o.matrix_world.translation.copy()
+        rot = Matrix.Translation(ctr) @ Matrix.Rotation(rad, 4, "Z") @ Matrix.Translation(-ctr)
+        o.matrix_world = rot @ o.matrix_world
+    # steering wheel bone: rotate around its local X axis (proportional to wheel angle)
+    if rig is not None:
+        pb = rig.pose.bones.get("ANC_SteeringWheel_00")
+        if pb is not None:
+            pb.rotation_mode = "QUATERNION"
+            sw_rad = -rad * 10.0
+            try:
+                pb.rotation_quaternion = Quaternion((1.0, 0.0, 0.0), sw_rad) @ pb.rotation_quaternion
+            except Exception:
+                pass
+    bpy.context.view_layer.update()
+
+
+def _bl_material_emission(name, hexcol, strength=1.0):
+    lin = hex_to_linear(hexcol)
+    mat = bpy.data.materials.new(name)
+    mat.use_nodes = True
+    nt = mat.node_tree
+    for n in list(nt.nodes):
+        if n.type not in ("OUTPUT_MATERIAL",):
+            nt.nodes.remove(n)
+    out = next((n for n in nt.nodes if n.type == "OUTPUT_MATERIAL"), None) or nt.nodes.new("ShaderNodeOutputMaterial")
+    em = nt.nodes.new("ShaderNodeEmission")
+    em.inputs["Color"].default_value = (lin[0], lin[1], lin[2], 1.0)
+    em.inputs["Strength"].default_value = strength
+    nt.links.new(em.outputs[0], out.inputs["Surface"])
+    return mat
+
+
+def _add_bl_mesh_obj(name, verts, faces, mat, coll=None):
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(verts, [], faces)
+    me.update()
+    ob = bpy.data.objects.new(name, me)
+    (coll or bpy.context.scene.collection).objects.link(ob)
+    if mat is not None:
+        me.materials.append(mat)
+    return ob
+
+
+def apply_scene_from_plan(scene, plan, center, radius, mn):
+    """Rebuild world / backdrop / ground / studio lights / car light fixtures from the preview scene."""
+    sc = plan.get("scene") or {}
+    env_name = sc.get("env") if sc.get("env") in ENV_SHELLS_BL else "dark"
+    env = ENV_SHELLS_BL[env_name]
+    custom_env = None
+    if sc.get("env") == "custom":
+        epth = sc.get("envPath") or ""
+        if epth and os.path.isfile(epth):
+            custom_env = epth
+    fx = plan.get("fixtures") or {}
+    col_stage = ensure_collection("05_场景与灯光")
+
+    # ---- world: subtle ambient, gradient backdrop sphere provides the visible shell ----
+    world = scene.world
+    if world is None:
+        world = bpy.data.worlds.new("World")
+        scene.world = world
+    world.use_nodes = True
+    wnt = world.node_tree
+    if custom_env:
+        # custom EXR / HDR environment map as world lighting + visible backdrop
+        for n in list(wnt.nodes):
+            wnt.nodes.remove(n)
+        wout = wnt.nodes.new("ShaderNodeOutputWorld")
+        wbg = wnt.nodes.new("ShaderNodeBackground")
+        wbg.inputs["Strength"].default_value = float(sc.get("envIntensity") or 1.0)
+        wenv = wnt.nodes.new("ShaderNodeTexEnvironment")
+        try:
+            wenv.image = bpy.data.images.load(custom_env, check_existing=True)
+            wenv.projection = "EQUIRECTANGULAR"
+            wnt.links.new(wenv.outputs["Color"], wbg.inputs["Color"])
+            wnt.links.new(wbg.outputs[0], wout.inputs["Surface"])
+        except Exception:
+            wbg.inputs["Color"].default_value = (0.05, 0.05, 0.06, 1.0)
+            wnt.links.new(wbg.outputs[0], wout.inputs["Surface"])
+    elif world.use_nodes:
+        if not any(n.type == "BACKGROUND" for n in wnt.nodes):
+            wout = wnt.nodes.new("ShaderNodeOutputWorld")
+            wbg = wnt.nodes.new("ShaderNodeBackground")
+            wnt.links.new(wbg.outputs[0], wout.inputs["Surface"])
+        for n in wnt.nodes:
+            if n.type == "BACKGROUND":
+                lin = hex_to_linear(env["bottom"])
+                n.inputs[0].default_value = (lin[0] * 0.7, lin[1] * 0.7, lin[2] * 0.7, 1.0)
+                n.inputs[1].default_value = float(env.get("world", 0.55))
+                break
+
+    # ---- backdrop sphere with vertical gradient (emission), skipped for custom env maps ----
+    import bmesh
+    if not custom_env:
+        bm = bmesh.new()
+        bmesh.ops.create_uvsphere(bm, u_segments=32, v_segments=20, radius=radius * 18.0)
+        bm.to_mesh(me := bpy.data.meshes.new("SceneShell"))
+        bm.free()
+        shell = bpy.data.objects.new("场景外壳_环境渐变", me)
+        col_stage.objects.link(shell)
+        shell.location = center
+        # invert faces so the camera sees the inside
+        for poly in me.polygons:
+            poly.flip()
+        me.update()
+        smat = bpy.data.materials.new("SceneShellGradient")
+        smat.use_nodes = True
+        snt = smat.node_tree
+        for n in list(snt.nodes):
+            if n.type not in ("OUTPUT_MATERIAL",):
+                snt.nodes.remove(n)
+        sout = next((n for n in snt.nodes if n.type == "OUTPUT_MATERIAL"), None) or snt.nodes.new("ShaderNodeOutputMaterial")
+        tc = snt.nodes.new("ShaderNodeTexCoord")
+        sep = snt.nodes.new("ShaderNodeSeparateXYZ")
+        ramp = snt.nodes.new("ShaderNodeValToRGB")
+        em = snt.nodes.new("ShaderNodeEmission")
+        em.inputs["Strength"].default_value = 1.0
+        snt.links.new(tc.outputs["Generated"], sep.inputs["Vector"])
+        snt.links.new(sep.outputs["Y"], ramp.inputs["Fac"])
+        lt = hex_to_linear(env["top"]); lb = hex_to_linear(env["bottom"])
+        ramp.color_ramp.elements[0].position = 0.44
+        ramp.color_ramp.elements[0].color = (lb[0], lb[1], lb[2], 1.0)
+        ramp.color_ramp.elements[1].position = 0.9
+        ramp.color_ramp.elements[1].color = (lt[0], lt[1], lt[2], 1.0)
+        snt.links.new(ramp.outputs["Color"], em.inputs["Color"])
+        snt.links.new(em.outputs[0], sout.inputs["Surface"])
+        me.materials.append(smat)
+        try:
+            smat.use_backface_culling = False
+        except Exception:
+            pass
+
+    # ---- ground recolor ----
+    gm = bpy.data.objects.get("展示地面")
+    if gm and gm.data.materials:
+        gmat = gm.data.materials[0]
+        if gmat.use_nodes:
+            gb = gmat.node_tree.nodes.get("Principled BSDF")
+            if gb:
+                gl = hex_to_linear(env["ground"])
+                set_in(gb, "Base Color", (gl[0], gl[1], gl[2], 1.0))
+                set_in(gb, "Roughness", env["ground_rough"])
+                set_in(gb, "Metallic", env["metal"])
+
+    # ---- studio lights ----
+    for o in list(bpy.data.objects):
+        if o.type == "LIGHT" and o.name.startswith(("Key_", "Fill_", "Rim_")):
+            bpy.data.objects.remove(o, do_unlink=True)
+    studio = sc.get("studio") if isinstance(sc.get("studio"), list) else []
+    if sc.get("studioOn", True):
+        for i, st in enumerate(studio[:3]):
+            if not isinstance(st, dict) or not st.get("enabled"):
+                continue
+            typ = st.get("type", "directional")
+            col = hex_to_linear(st.get("color") or "#ffffff")
+            inten = float(st.get("intensity") or 0.0)
+            p = gltf_point_to_bl(st.get("pos") or [3, 5, 3])
+            t = gltf_point_to_bl(st.get("target") or [0, 0.5, 0])
+            if typ == "directional":
+                ld = bpy.data.lights.new("棚灯_%d" % (i + 1), "SUN")
+                ld.energy = inten * 3.2; ld.color = (col[0], col[1], col[2])
+                lo = bpy.data.objects.new("棚灯_%d_平行光" % (i + 1), ld)
+                lo.location = p
+                lo.rotation_euler = (t - p).to_track_quat("-Z", "Y").to_euler()
+            elif typ == "point":
+                ld = bpy.data.lights.new("棚灯_%d" % (i + 1), "POINT")
+                ld.energy = inten * 240.0; ld.color = (col[0], col[1], col[2]); ld.shadow_soft_size = 0.4
+                lo = bpy.data.objects.new("棚灯_%d_点光" % (i + 1), ld)
+                lo.location = p
+            elif typ == "spot":
+                ld = bpy.data.lights.new("棚灯_%d" % (i + 1), "SPOT")
+                ld.energy = inten * 300.0; ld.color = (col[0], col[1], col[2])
+                ld.spot_size = math.radians(float(st.get("angle") or 40)); ld.spot_blend = 0.45
+                lo = bpy.data.objects.new("棚灯_%d_聚光" % (i + 1), ld)
+                lo.location = p
+                lo.rotation_euler = (t - p).to_track_quat("-Z", "Y").to_euler()
+            else:
+                ld = bpy.data.lights.new("棚灯_%d" % (i + 1), "AREA")
+                ld.energy = inten * 260.0; ld.color = (col[0], col[1], col[2]); ld.size = float(st.get("size") or 2.2)
+                lo = bpy.data.objects.new("棚灯_%d_柔光" % (i + 1), ld)
+                lo.location = p
+                lo.rotation_euler = (t - p).to_track_quat("-Z", "Y").to_euler()
+            col_stage.objects.link(lo)
+            lo["preview_pos"] = list(st.get("pos") or [])
+            lo["preview_type"] = typ
+            if st.get("shadow") and sc.get("shadows", True) and hasattr(ld, "use_shadow"):
+                ld.use_shadow = True
+
+    # ---- car light fixtures (head spot beams, tail/reverse point glows) ----
+    ls = (plan.get("lights") or {}).get("state") or {}
+    lcols = (plan.get("lights") or {}).get("colors") or {}
+    def add_car_light(name, ltype, items, hexcol, energy, spot_deg=None, filter_re=None):
+        for j, e in enumerate(items or []):
+            if not e.get("matrix"):
+                continue
+            nm = e.get("name") or ""
+            if filter_re and not re.search(filter_re, nm):
+                continue
+            p = gltf_point_to_bl([e["matrix"][12], e["matrix"][13], e["matrix"][14]])
+            col = hex_to_linear(hexcol or "#ffffff")
+            ld = bpy.data.lights.new("%s_%d" % (name, j + 1), ltype)
+            ld.energy = energy; ld.color = (col[0], col[1], col[2])
+            if ltype == "SPOT":
+                ld.spot_size = math.radians(spot_deg or 30); ld.spot_blend = 0.55
+            lo = bpy.data.objects.new("%s_%d" % (name, j + 1), ld)
+            lo.location = p
+            if ltype == "SPOT":
+                # headlights point along glTF +X (car forward) -> Blender -Y
+                dirv = Vector((0.0, -1.0, -0.08))
+                lo.rotation_euler = dirv.to_track_quat("-Z", "Y").to_euler()
+            col_stage.objects.link(lo)
+    if ls.get("head"):
+        items = [e for e in (fx.get("head") or []) if re.search(r"Light_[LR]_01|FrontLight_[LR]", e.get("name") or "")]
+        if not items:
+            items = (fx.get("head") or [])[:2]
+        add_car_light("头灯_投射", "SPOT", items, lcols.get("head", "#f4f7ff"), 260.0, spot_deg=30)
+    if ls.get("tail"):
+        items = [e for e in (fx.get("tail") or []) if re.search(r"RearLight_[LR]|Light_[LR]_01", e.get("name") or "")]
+        if not items:
+            items = [e for e in (fx.get("tail") or []) if e.get("name") != "TailCenter"][:2]
+        add_car_light("尾灯_发光", "POINT", items, lcols.get("tail", "#ff2a1a"), 12.0)
+    if ls.get("reverse"):
+        items = (fx.get("reverse") or fx.get("tail") or [])[:2]
+        add_car_light("倒车灯_发光", "POINT", items, lcols.get("reverse", "#ffffff"), 8.0)
+
+    # ---- underglow bars + soft ground light ----
+    ug_plan = plan.get("underglow") or {}
+    if ug_plan.get("installed") and ls.get("underglow") and ug_plan.get("source") == "socket" or (ug_plan.get("installed") and ls.get("underglow") and ug_plan.get("redundant")):
+        ug_cfg = plan.get("config", {}).get("underglow") or {}
+        zones = ug_cfg.get("zones") or {}
+        bbox = fx.get("bodyBbox") or {"min": [-2.2, 0, -0.9], "max": [2.2, 1.2, 0.9]}
+        bx0, bx1 = bbox["min"], bbox["max"]
+        cx = (bx0[0] + bx1[0]) * 0.5; cz = (bx0[2] + bx1[2]) * 0.5; halfW = max(0.45, (bx1[2] - bx0[2]) * 0.5)
+        y0 = max(bx0[1] + 0.035, 0.028)
+        ug_items = fx.get("underglow") or []
+        pivot = Vector((cx, y0, cz))
+        if ug_plan.get("source") == "socket" and ug_items:
+            pivot = Vector((ug_items[0]["matrix"][12], ug_items[0]["matrix"][13], ug_items[0]["matrix"][14]))
+        def adj(cfg, key, fb=0.0):
+            try: return float(cfg.get(key, fb))
+            except Exception: return fb
+        red = bool(ug_plan.get("redundant"))
+        dx, dy, dz = (adj(ug_cfg, "dx"), adj(ug_cfg, "dy"), adj(ug_cfg, "dz")) if red else (0.0, 0.0, 0.0)
+        rx, ry, rz = (adj(ug_cfg, "rx"), adj(ug_cfg, "ry"), adj(ug_cfg, "rz")) if red else (0.0, 0.0, 0.0)
+        sx, sy, sz = (adj(ug_cfg, "sx", 1.0), adj(ug_cfg, "sy", 1.0), adj(ug_cfg, "sz", 1.0)) if red else (1.0, 1.0, 1.0)
+        blink = (ug_cfg.get("color") or "#19e3ff")
+        bright = max(0.1, adj(ug_cfg, "brightness", 1.0))
+        # glTF-frame transform applied to bar points: p' = pos + R * S * (p - pivot)
+        from mathutils import Euler
+        Rq = Euler((math.radians(rx), math.radians(ry), math.radians(rz)), "XYZ").to_matrix()
+        P = Vector((pivot.x + dx * 0.001, pivot.y + dy * 0.001, pivot.z + dz * 0.001))
+        def xform(pt):
+            q = Vector(((pt[0] - pivot.x) * sx, (pt[1] - pivot.y) * sy, (pt[2] - pivot.z) * sz))
+            return P + Rq @ q
+        zadj_all = ug_cfg.get("zoneAdj") or {}
+        xL, xR = bx0[0] + 0.28, bx1[0] - 0.28
+        zS = max(0.35, halfW * 0.68)
+        bxx = bx1[0] - bx0[0]
+        zone_defs = {
+            "front": ("前", (bx1[0] - 0.10, y0, cz), (0.55, 0.34)),
+            "rear": ("后", (bx0[0] + 0.10, y0, cz), (0.55, 0.34)),
+            "left": ("左", (cx, y0, cz + zS), (bxx * 0.72, 0.50)),
+            "right": ("右", (cx, y0, cz - zS), (bxx * 0.72, 0.50)),
+        }
+        for zk, (zlbl, base_c, base_sz) in zone_defs.items():
+            if not zones.get(zk, True):
+                continue
+            za = zadj_all.get(zk) if isinstance(zadj_all.get(zk), dict) else {}
+            zdx, zdy, zdz = float(za.get("dx") or 0.0), float(za.get("dy") or 0.0), float(za.get("dz") or 0.0)
+            zsx, zsz = float(za.get("sx", 1.0) or 1.0), float(za.get("sz", 1.0) or 1.0)
+            local = Vector((base_c[0] - pivot.x + zdx * 0.001, base_c[1] - pivot.y + zdy * 0.001, base_c[2] - pivot.z + zdz * 0.001))
+            # apply global transform (scale/rotate/translate) to the zone centre
+            wpos = P + Rq @ Vector((local.x * sx, local.y * sy, local.z * sz))
+            ld = bpy.data.lights.new("底盘灯_%s" % zlbl, "AREA")
+            col = hex_to_linear(blink)
+            ld.color = (col[0], col[1], col[2])
+            ld.shape = "RECTANGLE"
+            ld.size = max(0.2, base_sz[0] * zsx * sx)
+            ld.size_y = max(0.2, base_sz[1] * zsz * sz)
+            ld.energy = (10.0 if zk in ("front", "rear") else 14.0) * bright
+            lo = bpy.data.objects.new("底盘灯_%s" % zlbl, ld)
+            lo.location = gltf_point_to_bl([wpos.x, max(0.04, wpos.y + 0.06), wpos.z])
+            # area lights emit along local -Z; rotate to shine upward (+Y glTF -> +Z Blender)
+            lo.rotation_euler = (math.radians(180.0), 0.0, 0.0)
+            col_stage.objects.link(lo)
+
+    # ---- exhaust positions as empties for reference ----
+    for k, e in enumerate((fx.get("exhaust") or [])[:2]):
+        emp = bpy.data.objects.new("排气位置_%d" % (k + 1), None)
+        emp.empty_display_size = 0.08
+        p = e.get("matrix") or [0] * 16
+        emp.location = gltf_point_to_bl([p[12], p[13], p[14]])
+        col_stage.objects.link(emp)
 
 
 def main():

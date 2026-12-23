@@ -38,7 +38,323 @@ const S = {
   tab: 'parts', presetId: null, presetName: '', viewer: null,
   exportJob: null, exportLabel: '', pollTimer: null, rebuildSeq: 0, rebuildTimer: null,
   availableAnims: [], currentAnimId: '',
+  scene: null, scenePresets: [], settingsOpen: false, doors: { L: false, R: false },
+  photoMode: false, photo: null, engineOn: false, theme: { mode: 'dark', accent: '#ff5b1f' },
+  doorAnimCache: null,
+  animSlots: [], defaultPresetId: null, hdriFiles: null, hdriDir: 'Downloads',
 };
+
+/* ==========================================================================
+   Scene / theme / photo / fixture helpers
+   ========================================================================== */
+const PAINT_TYPE_LABELS = { solid: '纯色漆', metallic: '金属漆', pearl: '珠光漆', matte: '哑光漆', chameleon: '变色龙漆' };
+const ENV_LABELS = { dawn: '清晨', day: '白昼', dusk: '傍晚', midnight: '午夜' };
+const STUDIO_TYPES = { directional: '平行光', point: '点光', spot: '聚光', area: '柔光面光' };
+const LIGHT_NAMES_DOOR = { L: '左侧车门', R: '右侧车门' };
+
+function defaultScene() {
+  return {
+    env: 'dark', envFile: '', envIntensity: 1.0,
+    shadows: true, shadowSoft: 1, ao: true, taa: true, renderScale: 1, studioOn: true, animStopEnd: true,
+    lights: { head: false, tail: false, reverse: false, interior: false, underglow: false },
+    studio: [
+      { enabled: true, type: 'directional', color: '#fff3e2', intensity: 2.5, pos: [4.5, 8.5, 5.5], target: [0, 0.5, 0], size: 2.2, angle: 40, shadow: true },
+      { enabled: true, type: 'directional', color: '#9fd8ff', intensity: 1.6, pos: [-6, 4.5, -5], target: [0, 0.5, 0], size: 2.2, angle: 40, shadow: false },
+      { enabled: true, type: 'directional', color: '#ffb27a', intensity: 0.9, pos: [4, 2.5, -6], target: [0, 0.5, 0], size: 2.2, angle: 40, shadow: false },
+    ],
+    photo: null,
+  };
+}
+function normSceneState(src) {
+  const d = defaultScene();
+  const s = (src && typeof src === 'object') ? src : {};
+  const out = Object.assign({}, d, s);
+  out.env = ['dark', 'dawn', 'day', 'dusk', 'midnight', 'custom'].includes(s.env) ? s.env : d.env;
+  out.envFile = typeof s.envFile === 'string' ? s.envFile : '';
+  out.envIntensity = Math.max(0.2, Math.min(3, Number.isFinite(Number(s.envIntensity)) ? Number(s.envIntensity) : 1));
+  out.shadows = typeof s.shadows === 'boolean' ? s.shadows : d.shadows;
+  out.shadowSoft = Math.max(0, Math.min(3, Number.isFinite(Number(s.shadowSoft)) ? Number(s.shadowSoft) : 1));
+  out.ao = typeof s.ao === 'boolean' ? s.ao : d.ao;
+  out.taa = typeof s.taa === 'boolean' ? s.taa : d.taa;
+  out.studioOn = typeof s.studioOn === 'boolean' ? s.studioOn : d.studioOn;
+  out.animStopEnd = typeof s.animStopEnd === 'boolean' ? s.animStopEnd : true;
+  out.renderScale = Math.max(0.5, Math.min(2, Number(s.renderScale) || 1));
+  const l = (s.lights && typeof s.lights === 'object') ? s.lights : {};
+  out.lights = { head: !!l.head, tail: !!l.tail, reverse: !!l.reverse, interior: !!l.interior, underglow: !!l.underglow };
+  const arr = Array.isArray(s.studio) ? s.studio : [];
+  out.studio = [0, 1, 2].map((i) => {
+    const st = (arr[i] && typeof arr[i] === 'object') ? arr[i] : d.studio[i];
+    const def = d.studio[i];
+    const pos = Array.isArray(st.pos) ? st.pos : def.pos;
+    const tgt = Array.isArray(st.target) ? st.target : def.target;
+    return {
+      enabled: typeof st.enabled === 'boolean' ? st.enabled : def.enabled,
+      type: STUDIO_TYPES[st.type] ? st.type : def.type,
+      color: /^#[0-9a-fA-F]{6}$/.test(st.color || '') ? st.color : def.color,
+      intensity: Math.max(0, Math.min(12, Number.isFinite(Number(st.intensity)) ? Number(st.intensity) : def.intensity)),
+      pos: [0, 1, 2].map((k) => Math.max(-12, Math.min(12, Number(pos[k]) || 0))),
+      target: [0, 1, 2].map((k) => Math.max(-12, Math.min(12, Number(tgt[k]) || 0))),
+      size: Math.max(0.2, Math.min(8, Number(st.size) || def.size)),
+      angle: Math.max(10, Math.min(80, Number(st.angle) || def.angle)),
+      shadow: !!st.shadow,
+    };
+  });
+  return out;
+}
+function loadJson(key, fb) {
+  try { const raw = localStorage.getItem(key); return raw ? JSON.parse(raw) : fb; } catch (e) { return fb; }
+}
+function saveJson(key, val) { try { localStorage.setItem(key, JSON.stringify(val)); } catch (e) {} }
+
+function initUiState() {
+  let sc = loadJson('nfs_garage_scene', null);
+  S.scene = normSceneState(sc || { env: 'dark' });
+  if (!sc) S.scene.studio = defaultScene().studio;
+  S.scenePresets = loadJson('nfs_garage_scene_presets', []) || [];
+  S.photo = loadPhotoState();
+  const th = loadJson('nfs_garage_theme', null);
+  if (th && typeof th === 'object') S.theme = { mode: th.mode === 'light' ? 'light' : 'dark', accent: /^#[0-9a-fA-F]{6}$/.test(th.accent || '') ? th.accent : '#ff5b1f' };
+  applyTheme();
+}
+function applyTheme() {
+  const { mode, accent } = S.theme;
+  const root = document.documentElement;
+  root.setAttribute('data-theme', mode === 'light' ? 'light' : 'dark');
+  root.style.setProperty('--accent', accent);
+  const rgb = [1, 3, 5].map((i) => parseInt(accent.slice(i, i + 2), 16));
+  root.style.setProperty('--accent-rgb', rgb.join(','));
+  saveJson('nfs_garage_theme', S.theme);
+}
+function defaultPhoto() {
+  return {
+    exposure: 0, contrast: 0, saturation: 0, temperature: 0, tint: 0, vignette: 0.25,
+    aperture: 0, focus: 6, sharpen: 0.15, fov: 34, filter: 'none', resolution: '1920x1080', format: 'png', quality: 0.92,
+  };
+}
+function loadPhotoState() {
+  const d = defaultPhoto(); const p = loadJson('nfs_garage_photo', {}) || {};
+  const out = Object.assign({}, d, p);
+  out.resolution = /^\d+x\d+$/.test(out.resolution || '') ? out.resolution : d.resolution;
+  out.format = ['png', 'jpeg', 'webp'].includes(out.format) ? out.format : 'png';
+  out.fov = Math.max(12, Math.min(100, Number(out.fov) || 34));
+  out.focus = Math.max(0.4, Math.min(60, Number.isFinite(Number(out.focus)) ? Number(out.focus) : 6));
+  out.aperture = Math.max(0, Math.min(1, Number(out.aperture) || 0));
+  return out;
+}
+function savePhotoState() { saveJson('nfs_garage_photo', S.photo); }
+
+async function loadHdriList(force = false) {
+  if (!force && Array.isArray(S.hdriFiles)) return S.hdriFiles;
+  S.hdriFiles = null;
+  try {
+    const r = await api('/api/hdri/list');
+    S.hdriFiles = r.files || [];
+    S.hdriDir = r.dir || 'Downloads';
+    if (S.hdriFiles.length && S.scene && S.scene.env === 'custom' && !S.scene.envFile) {
+      S.scene.envFile = S.hdriFiles[0].name;
+      saveJson('nfs_garage_scene', S.scene);
+      if (S.viewer) S.viewer.applySceneState(S.scene);
+    }
+  } catch (e) { S.hdriFiles = []; S.hdriDir = 'Downloads'; }
+  return S.hdriFiles;
+}
+
+/* ---------- transform3 + config initialisers ---------- */
+const T3_KEYS = ['dx', 'dy', 'dz', 'rx', 'ry', 'rz', 'sx', 'sy', 'sz'];
+function hexOr(v, fb) { return (typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v.trim())) ? v.trim().toLowerCase() : fb; }
+function normT3(src, limitPos = 2000) {
+  const s = (src && typeof src === 'object') ? src : {};
+  const num = (v, fb) => (Number.isFinite(Number(v)) ? Number(v) : fb);
+  return {
+    dx: Math.max(-limitPos, Math.min(limitPos, num(s.dx, 0))),
+    dy: Math.max(-limitPos, Math.min(limitPos, num(s.dy, 0))),
+    dz: Math.max(-limitPos, Math.min(limitPos, num(s.dz, 0))),
+    rx: Math.max(-180, Math.min(180, num(s.rx, 0))),
+    ry: Math.max(-180, Math.min(180, num(s.ry, 0))),
+    rz: Math.max(-180, Math.min(180, num(s.rz, 0))),
+    sx: Math.max(0.2, Math.min(5, num(s.sx, 1))),
+    sy: Math.max(0.2, Math.min(5, num(s.sy, 1))),
+    sz: Math.max(0.2, Math.min(5, num(s.sz, 1))),
+  };
+}
+function adjustTransform3Matrix(baseArr, adj, limitPos = 2000) {
+  const a = normT3(adj, limitPos);
+  const m = new THREE.Matrix4().fromArray(baseArr);
+  const p = new THREE.Vector3(), q = new THREE.Quaternion(), s = new THREE.Vector3();
+  m.decompose(p, q, s);
+  const dq = new THREE.Quaternion().setFromEuler(new THREE.Euler(
+    THREE.MathUtils.degToRad(a.rx), THREE.MathUtils.degToRad(a.ry), THREE.MathUtils.degToRad(a.rz), 'XYZ'));
+  q.premultiply(dq);
+  p.x += a.dx / 1000; p.y += a.dy / 1000; p.z += a.dz / 1000;
+  s.x *= a.sx; s.y *= a.sy; s.z *= a.sz;
+  return new THREE.Matrix4().compose(p, q, s).toArray();
+}
+function ensureLightsCfg() {
+  if (!S.cfg) return null;
+  const def = ((S.manifest && S.manifest.defaultConfig) || {}).lights || {};
+  const src = (S.cfg.lights && typeof S.cfg.lights === 'object') ? S.cfg.lights : {};
+  const mk = (k, fb, adj) => {
+    const o = (src[k] && typeof src[k] === 'object') ? src[k] : {};
+    const d = def[k] || fb;
+    const out = { color: hexOr(o.color, hexOr(d.color, fb.color)) };
+    if (adj) {
+      out.redundant = typeof o.redundant === 'boolean' ? o.redundant : !!d.redundant;
+      Object.assign(out, normMountAdj(o.dx !== undefined ? o : d, 1500));
+    }
+    return out;
+  };
+  S.cfg.lights = {
+    head: mk('head', { color: '#f4f7ff', redundant: false }, true),
+    tail: mk('tail', { color: '#ff2a1a', redundant: false }, true),
+    reverse: mk('reverse', { color: '#ffffff' }, false),
+    interior: mk('interior', { color: '#ffd8a8' }, false),
+  };
+  return S.cfg.lights;
+}
+const UG_ZONES = ['front', 'rear', 'left', 'right'];
+function normZoneAdj(src) {
+  const out = {};
+  for (const z of UG_ZONES) {
+    const a = normT3((src && src[z]) || {}, 2000);
+    // per-zone defaults: zero offset, 100% scale, no rotation
+    out[z] = { dx: a.dx, dy: a.dy, dz: a.dz, rx: a.rx, ry: a.ry, rz: a.rz, sx: a.sx, sy: a.sy, sz: a.sz };
+  }
+  return out;
+}
+function ensureUnderglowCfg() {
+  if (!S.cfg) return null;
+  const def = ((S.manifest && S.manifest.defaultConfig) || {}).underglow || {};
+  const src = (S.cfg.underglow && typeof S.cfg.underglow === 'object') ? S.cfg.underglow : {};
+  const zonesDef = def.zones || { front: true, rear: true, left: true, right: true };
+  const zsrc = (src.zones && typeof src.zones === 'object') ? src.zones : {};
+  const t = normT3(src.dx !== undefined ? src : def, 2000);
+  S.cfg.underglow = {
+    installed: typeof src.installed === 'boolean' ? src.installed : !!def.installed,
+    zones: { front: zsrc.front !== false && (typeof zsrc.front === 'boolean' ? zsrc.front : zonesDef.front !== false), rear: zsrc.rear !== false && (typeof zsrc.rear === 'boolean' ? zsrc.rear : zonesDef.rear !== false), left: zsrc.left !== false && (typeof zsrc.left === 'boolean' ? zsrc.left : zonesDef.left !== false), right: zsrc.right !== false && (typeof zsrc.right === 'boolean' ? zsrc.right : zonesDef.right !== false) },
+    color: hexOr(src.color, hexOr(def.color, '#19e3ff')),
+    brightness: Math.max(0.1, Math.min(3, Number.isFinite(Number(src.brightness)) ? Number(src.brightness) : 1)),
+    redundant: typeof src.redundant === 'boolean' ? src.redundant : (def.redundant !== false),
+    ...t,
+    zoneAdj: normZoneAdj(src.zoneAdj || def.zoneAdj || {}),
+  };
+  return S.cfg.underglow;
+}
+function ensureExhaustCfg() {
+  if (!S.cfg) return null;
+  const def = ((S.manifest && S.manifest.defaultConfig) || {}).exhaust || {};
+  const src = (S.cfg.exhaust && typeof S.cfg.exhaust === 'object') ? S.cfg.exhaust : {};
+  const t = normT3(src.dx !== undefined ? src : def, 2000);
+  S.cfg.exhaust = {
+    installed: typeof src.installed === 'boolean' ? src.installed : !!def.installed,
+    color: hexOr(src.color, hexOr(def.color, '#ff7a1a')),
+    redundant: typeof src.redundant === 'boolean' ? src.redundant : (def.redundant !== false),
+    ...t,
+  };
+  return S.cfg.exhaust;
+}
+function ensurePaintsCfg() {
+  if (!S.cfg) return null;
+  const def = ((S.manifest && S.manifest.defaultConfig) || {}).paints || {};
+  const src = (S.cfg.paints && typeof S.cfg.paints === 'object') ? S.cfg.paints : {};
+  const out = {};
+  let first = true;
+  for (const zn of Object.keys(def)) {
+    const d = def[zn] || {}, z = (src[zn] && typeof src[zn] === 'object') ? src[zn] : {};
+    const color = hexOr(z.color, first && hexOr(S.cfg.paint, null) ? hexOr(S.cfg.paint, null) : hexOr(d.color, '#c0392b'));
+    out[zn] = {
+      color,
+      color2: hexOr(z.color2, hexOr(d.color2, '#ffffff')),
+      type: PAINT_TYPE_LABELS[z.type] ? z.type : (PAINT_TYPE_LABELS[d.type] ? d.type : 'metallic'),
+      metallic: Math.max(0, Math.min(1, Number.isFinite(Number(z.metallic)) ? Number(z.metallic) : (d.metallic ?? 0.72))),
+      roughness: Math.max(0.02, Math.min(1, Number.isFinite(Number(z.roughness)) ? Number(z.roughness) : (d.roughness ?? 0.27))),
+      clearcoat: Math.max(0, Math.min(1, Number.isFinite(Number(z.clearcoat)) ? Number(z.clearcoat) : (d.clearcoat ?? 0.85))),
+      clearcoatRoughness: Math.max(0.01, Math.min(1, Number.isFinite(Number(z.clearcoatRoughness)) ? Number(z.clearcoatRoughness) : (d.clearcoatRoughness ?? 0.06))),
+    };
+    first = false;
+  }
+  if (!Object.keys(out).length) out.paint = { color: hexOr(S.cfg.paint, '#c0392b'), color2: '#ffffff', type: 'metallic', metallic: 0.72, roughness: 0.27, clearcoat: 0.85, clearcoatRoughness: 0.06 };
+  S.cfg.paints = out;
+  S.cfg.paint = Object.values(out)[0].color;
+  return out;
+}
+function ensureAlphaCfg() {
+  if (!S.cfg) return null;
+  const mats = (S.manifest && S.manifest.alphaTileMats) || [];
+  const def = ((S.manifest && S.manifest.defaultConfig) || {}).alphaTile || {};
+  const src = (S.cfg.alphaTile && typeof S.cfg.alphaTile === 'object') ? S.cfg.alphaTile : {};
+  const out = {};
+  for (const t of mats) {
+    const mn = t.mat; const d = def[mn] || {}, v = src[mn] || {};
+    out[mn] = {
+      enabled: typeof v.enabled === 'boolean' ? v.enabled : (d.enabled !== false),
+      tiles: Math.max(1, Math.min(64, Math.round(Number.isFinite(Number(v.tiles)) ? Number(v.tiles) : (d.tiles || 16)))),
+      size: Math.max(128, Math.min(4096, Math.round(Number.isFinite(Number(v.size)) ? Number(v.size) : (d.size || 1024)))),
+      uv: Math.max(0, Math.min(3, Math.round(Number.isFinite(Number(v.uv)) ? Number(v.uv) : (d.uv != null ? d.uv : (t.uv != null ? t.uv : 0))))),
+    };
+  }
+  S.cfg.alphaTile = out;
+  return out;
+}
+function ensureAllCfg() {
+  if (!S.cfg) return;
+  ensurePlatesCfg(); ensureSpoilerAdj(); ensureWheelManual();
+  ensureLightsCfg(); ensureUnderglowCfg(); ensureExhaustCfg(); ensurePaintsCfg(); ensureAlphaCfg();
+  if (typeof S.cfg.steer !== 'object' || S.cfg.steer == null) S.cfg.steer = { angle: 0 };
+  S.cfg.steer.angle = Math.max(-45, Math.min(45, Number(S.cfg.steer.angle) || 0));
+}
+const FIXTURE_SOCKET_NAMES = {
+  head: ['PS_FrontLight_L_01', 'PS_FrontLight_R_01', 'HeadCenter'],
+  tail: ['PS_RearLight_L_01', 'PS_RearLight_R_01', 'TailCenter'],
+  underglow: ['PS_NitrogenLight_L', 'PS_NitrogenLight_R'],
+  exhaust: ['TailPipe'],
+  backfire: ['PS_Fire_L_01', 'PS_Fire_R_01', 'PS_Flre_L_01', 'PS_Flre_R_01', 'PS_Fire_L_02', 'PS_Flre_R_02', 'PS_Jet_L_01', 'PS_Jet_R_01', 'PS_Jet_L_02', 'PS_Jet_R_02'],
+};
+function fixtureLists(cfg = S.cfg) {
+  const m = S.manifest; const fx = (m && m.fixtures) || {};
+  const front = slotOptionOf('front_kit', cfg.parts.front_kit);
+  const rear = slotOptionOf('rear_kit', cfg.parts.rear_kit);
+  const socks = Object.assign({}, (front && front.sockets) || {}, (rear && rear.sockets) || {});
+  const lists = {}, sources = {};
+  for (const k of Object.keys(FIXTURE_SOCKET_NAMES)) {
+    const live = [];
+    for (const nm of FIXTURE_SOCKET_NAMES[k]) {
+      const e = socks[nm];
+      if (e && e.matrix) live.push({ name: nm, matrix: e.matrix.slice() });
+    }
+    sources[k] = live.length ? 'socket' : (((fx.source || {})[k]) || 'missing');
+    lists[k] = live.length ? live : ((fx[k] || []).map((e) => ({ name: e.name, matrix: e.matrix.slice() })));
+  }
+  if (!lists.backfire.length) lists.backfire = lists.exhaust;
+  return { lists, sources, steeringBone: fx.steeringBone || null, bbox: fx.bodyBbox || { min: [-2.2, 0, -0.9], max: [2.2, 1.2, 0.9] } };
+}
+function lightFixtureInfo(cfg = S.cfg) {
+  const fl = fixtureLists(cfg); const lc = ensureLightsCfg();
+  const adjL = (lst, adj) => lst.map((e) => ({ name: e.name, matrix: adjustMountMatrix(e.matrix, adj, 1500) }));
+  const rawL = (lst) => lst.map((e) => ({ name: e.name, matrix: e.matrix.slice() }));
+  const mkLight = (key, srcKey) => {
+    const red = !!lc[key].redundant;
+    const src = fl.sources[srcKey];
+    const items = red ? adjL(fl.lists[srcKey], lc[key]) : rawL(fl.lists[srcKey]);
+    return { source: src, redundant: red, missing: src === 'missing', ready: src === 'socket' || red, items };
+  };
+  const head = mkLight('head', 'head');
+  const tail = mkLight('tail', 'tail');
+  const reverse = { source: fl.sources.tail, items: rawL(fl.lists.tail), ready: fl.sources.tail === 'socket' || !!lc.tail.redundant };
+  const ug = ensureUnderglowCfg(), ex = ensureExhaustCfg();
+  const ugRed = !!ug.redundant, exRed = !!ex.redundant;
+  const ugItems = ugRed ? fl.lists.underglow.map((e) => ({ name: e.name, matrix: adjustTransform3Matrix(e.matrix, ug, 2000) })) : rawL(fl.lists.underglow);
+  const exItems = exRed ? fl.lists.exhaust.map((e) => ({ name: e.name, matrix: adjustTransform3Matrix(e.matrix, ex, 2000) })) : rawL(fl.lists.exhaust);
+  const bfItems = exRed ? fl.lists.backfire.map((e) => ({ name: e.name, matrix: adjustTransform3Matrix(e.matrix, ex, 2000) })) : rawL(fl.lists.backfire);
+  const ugReady = !!ug.installed && Object.values(ug.zones).some(Boolean) && (fl.sources.underglow === 'socket' || ugRed);
+  const exReady = !!ex.installed && (fl.sources.exhaust === 'socket' || exRed);
+  return {
+    sources: fl.sources, steeringBone: fl.steeringBone, bbox: fl.bbox,
+    head, tail, reverse,
+    underglow: { source: fl.sources.underglow, redundant: ugRed, missing: fl.sources.underglow === 'missing', ready: ugReady, items: ugItems },
+    exhaust: { source: fl.sources.exhaust, redundant: exRed, missing: fl.sources.exhaust === 'missing', ready: exReady, items: exItems, backfire: bfItems },
+  };
+}
+
 
 /* ==========================================================================
    3D Viewer
@@ -53,7 +369,8 @@ class Viewer {
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.06;
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.VSMShadowMap;
+    this.renderer.shadowMap.autoUpdate = true;
 
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(34, 1, 0.05, 160);
@@ -69,16 +386,152 @@ class Viewer {
     this.controls.update();
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.roomEnv = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environment = this.roomEnv;
     this.scene.environmentIntensity = 1.08;
     pmrem.dispose();
 
     this._buildStage();
     this._buildLights();
 
+    // ---- render pipeline: sceneRT -> composite (AO / DOF / glass / TAA) -> blit ----
+    this.sceneState = null;
+    this.aoEnabled = true; this.taaEnabled = true; this.aoStrength = 1.2;
+    this.rt = null; this.glassRT = null; this.compRT = [null, null]; this.compIdx = 0;
+    this._histValid = false; this._taaFrame = 0;
+    this._prevCamPos = new THREE.Vector3(1e9, 1e9, 1e9); this._prevCamQuat = new THREE.Quaternion();
+    this._envState = { file: '', tex: null, pmrem: null, token: 0 };
+    this.postScene = new THREE.Scene();
+    this.postCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    this.compMat = new THREE.ShaderMaterial({
+      uniforms: {
+        tDiffuse: { value: null }, tDepth: { value: null }, tGlass: { value: null }, tHistory: { value: null },
+        uTexel: { value: new THREE.Vector2(1 / 800, 1 / 500) }, uSize: { value: new THREE.Vector2(800, 500) },
+        uNear: { value: 0.05 }, uFar: { value: 160 },
+        uAO: { value: 1 }, uAOStrength: { value: 1.2 }, uGlass: { value: 1 },
+        uTAA: { value: 1 }, uBlend: { value: 1 }, uHistoryOk: { value: 0 },
+        uAperture: { value: 0 }, uFocus: { value: 6 },
+      },
+      vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+      fragmentShader: [
+        'uniform sampler2D tDiffuse; uniform sampler2D tDepth; uniform sampler2D tGlass; uniform sampler2D tHistory;',
+        'uniform vec2 uTexel; uniform vec2 uSize; uniform float uNear; uniform float uFar;',
+        'uniform float uAO; uniform float uAOStrength; uniform float uGlass; uniform float uTAA; uniform float uBlend; uniform float uHistoryOk;',
+        'uniform float uAperture; uniform float uFocus;',
+        'varying vec2 vUv;',
+        'float lin(float d){ float z = d * 2.0 - 1.0; return (2.0 * uNear * uFar) / (uFar + uNear - z * (uFar - uNear)); }',
+        'vec3 linCol(vec3 c){ return c; }',
+        'void main(){',
+        '  vec2 uv = vUv;',
+        '  vec3 col = texture2D(tDiffuse, uv).rgb;',
+        '  float c = lin(texture2D(tDepth, uv).x);',
+        '  float glass = texture2D(tGlass, uv).r;',
+        '  // ---- depth of field (photo mode): focus plane with spiral gather ----',
+        '  if (uAperture > 0.001) {',
+        '    float coc = clamp(abs(c - uFocus) / max(uFocus, 0.6) * uAperture, 0.0, 1.0);',
+        '    if (coc > 0.012) {',
+        '      float rad = coc * uSize.y * 0.016;',
+        '      vec3 acc = col; float wsum = 1.0;',
+        '      for (int i = 0; i < 14; i++) {',
+        '        float fi = float(i);',
+        '        float ang = fi * 2.3999632;',
+        '        float rr = sqrt((fi + 0.5) / 14.0) * rad;',
+        '        vec2 suv = uv + vec2(cos(ang), sin(ang)) * rr * uTexel;',
+        '        float sd = lin(texture2D(tDepth, suv).x);',
+        '        float sc2 = clamp(abs(sd - uFocus) / max(uFocus, 0.6) * uAperture, 0.0, 1.0);',
+        '        float w = (sd < c - 0.2) ? 0.22 : 1.0;',
+        '        w *= 1.0 + sc2 * 1.2;',
+        '        acc += texture2D(tDiffuse, suv).rgb * w;',
+        '        wsum += w;',
+        '      }',
+        '      col = acc / wsum;',
+        '    }',
+        '  }',
+        '  // ---- improved SSAO: distance-aware radius, lighter in direct light, suppressed behind glass ----',
+        '  if (uAO > 0.5) {',
+        '    float occ = 0.0;',
+        '    float focal = uSize.y * 0.9;',
+        '    float radPx = clamp(0.085 * focal / max(c, 0.45), 2.0, uSize.y * 0.055);',
+        '    float rot = fract(sin(dot(uv * uSize, vec2(12.9898, 78.233))) * 43758.5453) * 6.2831853;',
+        '    for (int i = 0; i < 16; i++) {',
+        '      float fi = float(i);',
+        '      float ang = fi * 2.3999632 + rot;',
+        '      float rr = sqrt((fi + 0.5) / 16.0);',
+        '      vec2 off = vec2(cos(ang), sin(ang)) * rr * radPx * uTexel;',
+        '      float sd = lin(texture2D(tDepth, uv + off).x);',
+        '      float diff = c - sd;',
+        '      if (diff > 0.0) {',
+        '        occ += smoothstep(0.014, 0.10, diff) * (1.0 - smoothstep(0.35, 1.25, diff));',
+        '      }',
+        '    }',
+        '    occ /= 16.0;',
+        '    float farFade = 1.0 - smoothstep(11.0, 26.0, c);',
+        '    float ao = clamp(1.0 - occ * uAOStrength * farFade * (1.0 - glass * 0.94), 0.56, 1.0);',
+        '    float lum = max(col.r, max(col.g, col.b));',
+        '    float lit = smoothstep(0.16, 0.72, lum);',
+        '    ao = mix(ao, 1.0, lit * 0.66);',
+        '    col *= ao;',
+        '  }',
+        '  // ---- glass absorption: interior seen through tinted glass is slightly darker ----',
+        '  if (uGlass > 0.5) {',
+        '    float g = smoothstep(0.02, 0.8, glass);',
+        '    col *= mix(1.0, 0.72, g);',
+        '    col *= mix(vec3(1.0), vec3(0.97, 0.995, 1.035), g);',
+        '  }',
+        '  vec3 finalCol = col;',
+        '  if (uTAA > 0.5 && uHistoryOk > 0.5) {',
+        '    vec3 hist = texture2D(tHistory, uv).rgb;',
+        '    vec3 mn = col, mx = col;',
+        '    for (int yy = -1; yy <= 1; yy++) {',
+        '      for (int xx = -1; xx <= 1; xx++) {',
+        '        vec3 s = texture2D(tDiffuse, uv + vec2(float(xx), float(yy)) * uTexel).rgb;',
+        '        mn = min(mn, s); mx = max(mx, s);',
+        '      }',
+        '    }',
+        '    hist = clamp(hist, mn, mx);',
+        '    finalCol = mix(hist, col, uBlend);',
+        '  }',
+        '  gl_FragColor = vec4(finalCol, 1.0);',
+        '}',
+      ].join('\n'),
+      depthTest: false, depthWrite: false,
+    });
+    this.blitMat = new THREE.ShaderMaterial({
+      uniforms: { tDiffuse: { value: null } },
+      vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+      fragmentShader: ['uniform sampler2D tDiffuse; varying vec2 vUv;', 'void main(){ gl_FragColor = vec4(texture2D(tDiffuse, vUv).rgb, 1.0);', '}'].join('\n'),
+      depthTest: false, depthWrite: false,
+    });
+    this.postQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.compMat);
+    this.postQuad.frustumCulled = false;
+    this.postScene.add(this.postQuad);
+    this._glassMaskWhite = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 1, depthWrite: false, side: THREE.DoubleSide, toneMapped: false });
+    this._glassMaskBlack = new THREE.MeshBasicMaterial({ color: 0x000000, transparent: false, depthWrite: true, side: THREE.DoubleSide, toneMapped: false });
+
+    this.paintMats = new Map();
+    this.alphaTileCfg = {};
+    this.cfgRef = null;
+    this.lightState = { head: false, tail: false, reverse: false, interior: false, underglow: false };
+    this.lightColors = { head: '#f4f7ff', tail: '#ff2a1a', reverse: '#ffffff', interior: '#ffd8a8' };
+    this.lightGroup = new THREE.Group(); this.lightGroup.name = 'lightFixtures';
+    this.underglowGroup = new THREE.Group(); this.underglowGroup.name = 'underglow';
+    this.fxGroup = new THREE.Group(); this.fxGroup.name = 'fx';
+    this.particles = [];
+    this.particleGroup = new THREE.Group(); this.particleGroup.name = 'particles';
+    this.smokeTimer = 0; this.engineOn = false; this.backfireFlash = 0;
+    this.steerAngle = 0;
+    this.doorStates = { L: null, R: null };
+    this.layers = []; this._layerSeq = 0; this._seqToken = 0; this._glowSprites = [];
+    this.photo = { active: false, keys: {}, drag: null, fov: 34, focus: 6 };
+    this._smokeTex = null;
+
     this.carGroup = new THREE.Group();
     this.carGroup.name = 'car';
     this.scene.add(this.carGroup);
+    this.carGroup.add(this.lightGroup);
+    this.carGroup.add(this.underglowGroup);
+    this.carGroup.add(this.fxGroup);
+    this.carGroup.add(this.particleGroup);
     this.rigRoot = new THREE.Group();
     this.rigRoot.name = 'anim-rig';
     this.scene.add(this.rigRoot);
@@ -99,6 +552,7 @@ class Viewer {
       color: new THREE.Color('#ff5b1f'), metalness: 0.72, roughness: 0.27,
       clearcoat: 0.9, clearcoatRoughness: 0.06, envMapIntensity: 1.25,
     });
+    this._bindPhotoEvents();
     this.tween = null;
     this.fit = { target: new THREE.Vector3(0, 0.55, 0), dist: 7.4 };
     this.resize();
@@ -110,28 +564,48 @@ class Viewer {
   }
 
   _buildStage() {
-    this.scene.add(new THREE.HemisphereLight(0xd6e4ff, 0x2a1c12, 0.55));
+    this.hemi = new THREE.HemisphereLight(0xd6e4ff, 0x2a1c12, 0.55);
+    this.scene.add(this.hemi);
 
-    const ground = new THREE.Mesh(
-      new THREE.PlaneGeometry(90, 90),
+    // environment shell: large inward-facing sphere with a vertical gradient
+    this.backdropMat = new THREE.ShaderMaterial({
+      uniforms: { uTop: { value: new THREE.Color('#0b0f16') }, uBottom: { value: new THREE.Color('#1a2230') } },
+      vertexShader: 'varying vec3 vDir; void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+      fragmentShader: [
+        'uniform vec3 uTop; uniform vec3 uBottom; varying vec3 vDir;',
+        'void main(){',
+        '  float t = clamp(vDir.y * 0.5 + 0.5, 0.0, 1.0);',
+        '  vec3 col = mix(uBottom, uTop, smoothstep(0.42, 0.92, t));',
+        '  gl_FragColor = vec4(col, 1.0);',
+        '  #include <colorspace_fragment>',
+        '}',
+      ].join('\n'),
+      side: THREE.BackSide, depthWrite: false, depthTest: false,
+    });
+    this.backdrop = new THREE.Mesh(new THREE.SphereGeometry(80, 32, 20), this.backdropMat);
+    this.backdrop.renderOrder = -10;
+    this.backdrop.frustumCulled = false;
+    this.scene.add(this.backdrop);
+    this.scene.background = null;
+
+    this.ground = new THREE.Mesh(
+      new THREE.PlaneGeometry(120, 120),
       new THREE.MeshStandardMaterial({ color: 0x0b0d11, roughness: 0.62, metalness: 0.3 })
     );
-    ground.rotation.x = -Math.PI / 2;
-    ground.position.y = -0.1;
-    ground.receiveShadow = true;
-    this.scene.add(ground);
+    this.ground.rotation.x = -Math.PI / 2;
+    this.ground.position.y = -0.1;
+    this.ground.receiveShadow = true;
+    this.scene.add(this.ground);
 
-    const podiumMat = new THREE.MeshStandardMaterial({ color: 0x151920, roughness: 0.34, metalness: 0.55 });
-    const podium = new THREE.Mesh(new THREE.CylinderGeometry(3.5, 3.62, 0.1, 96), podiumMat);
+    this.podiumMat = new THREE.MeshStandardMaterial({ color: 0x151920, roughness: 0.34, metalness: 0.55 });
+    const podium = new THREE.Mesh(new THREE.CylinderGeometry(3.5, 3.62, 0.1, 96), this.podiumMat);
     podium.position.y = -0.05;
     podium.receiveShadow = true;
     podium.castShadow = false;
     this.scene.add(podium);
 
-    const topPlate = new THREE.Mesh(
-      new THREE.CircleGeometry(3.48, 96),
-      new THREE.MeshStandardMaterial({ color: 0x1a1e26, roughness: 0.42, metalness: 0.45 })
-    );
+    this.plateMat = new THREE.MeshStandardMaterial({ color: 0x1a1e26, roughness: 0.42, metalness: 0.45 });
+    const topPlate = new THREE.Mesh(new THREE.CircleGeometry(3.48, 96), this.plateMat);
     topPlate.rotation.x = -Math.PI / 2;
     topPlate.position.y = 0.002;
     topPlate.receiveShadow = true;
@@ -160,29 +634,260 @@ class Viewer {
   }
 
   _buildLights() {
-    const key = new THREE.DirectionalLight(0xfff3e2, 2.5);
-    key.position.set(4.5, 8.5, 5.5);
-    key.castShadow = true;
-    key.shadow.mapSize.set(2048, 2048);
-    key.shadow.camera.left = -5.5; key.shadow.camera.right = 5.5;
-    key.shadow.camera.top = 5.5; key.shadow.camera.bottom = -5.5;
-    key.shadow.camera.near = 1; key.shadow.camera.far = 26;
-    key.shadow.bias = -0.0004;
-    key.shadow.normalBias = 0.02;
-    key.shadow.radius = 3;
-    this.scene.add(key);
+    // Studio lights are rebuilt from scene state (up to 3 configurable lights).
+    this.studioGroup = new THREE.Group();
+    this.studioGroup.name = 'studioLights';
+    this.scene.add(this.studioGroup);
+  }
 
-    const rim = new THREE.DirectionalLight(0x9fd8ff, 1.6);
-    rim.position.set(-6, 4.5, -5);
-    this.scene.add(rim);
+  ENV_SHELLS() {
+    return {
+      dark: { top: '#0b0f16', bottom: '#1a2230', ground: 0x0b0d11, groundR: 0.62, groundM: 0.3, podium: 0x151920, plate: 0x1a1e26, hemiSky: 0xd6e4ff, hemiGround: 0x2a1c12, hemiInt: 0.55, envInt: 1.08 },
+      dawn: { top: '#1b2740', bottom: '#d98e63', ground: 0x1a1412, groundR: 0.55, groundM: 0.25, podium: 0x211b1a, plate: 0x2a2220, hemiSky: 0xffd6b0, hemiGround: 0x2a1a12, hemiInt: 0.55, envInt: 0.95 },
+      day: { top: '#5f83ab', bottom: '#e6eef5', ground: 0x9aa3ad, groundR: 0.7, groundM: 0.15, podium: 0xb5bec8, plate: 0xc5ccd4, hemiSky: 0xffffff, hemiGround: 0x8a8f96, hemiInt: 0.9, envInt: 1.25 },
+      dusk: { top: '#2a1a35', bottom: '#d86a4a', ground: 0x1c1418, groundR: 0.55, groundM: 0.25, podium: 0x2a1e22, plate: 0x32252a, hemiSky: 0xffb27a, hemiGround: 0x1d1216, hemiInt: 0.58, envInt: 0.95 },
+      midnight: { top: '#04060c', bottom: '#131c32', ground: 0x05070a, groundR: 0.4, groundM: 0.35, podium: 0x0d1119, plate: 0x121722, hemiSky: 0x6b7cff, hemiGround: 0x05060a, hemiInt: 0.35, envInt: 0.55 },
+    };
+  }
 
-    const warm = new THREE.DirectionalLight(0xffb27a, 0.9);
-    warm.position.set(4, 2.5, -6);
-    this.scene.add(warm);
+  applySceneState(scene) {
+    const sc = scene || normSceneState({});
+    this.sceneState = sc;
+    this.aoEnabled = !!sc.ao;
+    this.taaEnabled = !!sc.taa;
+    this._histValid = false;
+    const r = this.renderer;
+    r.shadowMap.enabled = !!sc.shadows;
+    r.shadowMap.type = THREE.VSMShadowMap;
+    r.shadowMap.needsUpdate = true;
+    const scale = Math.max(0.5, Math.min(2, Number(sc.renderScale) || 1));
+    r.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2) * scale);
+    this._lastW = 0; this._lastH = 0;
+    this.resize();
+    // environment shell
+    const isCustom = sc.env === 'custom';
+    const env = this.ENV_SHELLS()[sc.env] || this.ENV_SHELLS().dark;
+    this._applyEnvironment(sc, env, isCustom);
+    this.backdrop.visible = !(isCustom && this._envState.tex);
+    if (!isCustom) {
+      this.backdropMat.uniforms.uTop.value.set(env.top);
+      this.backdropMat.uniforms.uBottom.value.set(env.bottom);
+    }
+    this.ground.material.color.setHex(env.ground);
+    this.ground.material.roughness = env.groundR;
+    this.ground.material.metalness = env.groundM;
+    this.podiumMat.color.setHex(env.podium);
+    this.plateMat.color.setHex(env.plate);
+    this.hemi.color.setHex(env.hemiSky);
+    this.hemi.groundColor.setHex(env.hemiGround);
+    this.hemi.intensity = isCustom ? Math.min(0.5, env.hemiInt) : env.hemiInt;
+    // studio lights
+    while (this.studioGroup.children.length) this.studioGroup.remove(this.studioGroup.children[0]);
+    const soft = Math.max(0, Math.min(3, Number(sc.shadowSoft) || 0));
+    if (sc.studioOn) {
+      (sc.studio || []).slice(0, 3).forEach((st, i) => {
+        if (!st || !st.enabled) return;
+        const col = new THREE.Color(st.color || '#ffffff');
+        const inten = Math.max(0, Number(st.intensity) || 0);
+        const p = st.pos || [3, 5, 3], t = st.target || [0, 0.5, 0];
+        let light, targetObj = null;
+        if (st.type === 'point') {
+          light = new THREE.PointLight(col, inten * 22, 40, 2);
+          light.position.set(p[0], p[1], p[2]);
+        } else if (st.type === 'directional') {
+          light = new THREE.DirectionalLight(col, inten);
+          light.position.set(p[0], p[1], p[2]);
+          targetObj = new THREE.Object3D(); targetObj.position.set(t[0], t[1], t[2]);
+        } else {
+          const ang = st.type === 'area' ? 72 : Math.max(8, Math.min(86, Number(st.angle) || 40));
+          light = new THREE.SpotLight(col, inten * 26, 45, THREE.MathUtils.degToRad(ang), st.type === 'area' ? 1.0 : 0.45, 2);
+          light.position.set(p[0], p[1], p[2]);
+          targetObj = new THREE.Object3D(); targetObj.position.set(t[0], t[1], t[2]);
+        }
+        if (st.shadow && sc.shadows) {
+          light.castShadow = true;
+          if (light.shadow) {
+            light.shadow.mapSize.set(1024, 1024);
+            if (light.shadow.camera) {
+              const cam = light.shadow.camera;
+              if (cam.isOrthographicCamera) { cam.left = -6; cam.right = 6; cam.top = 6; cam.bottom = -6; cam.near = 1; cam.far = 30; }
+              else { cam.near = 0.3; cam.far = 40; }
+              cam.updateProjectionMatrix();
+            }
+            light.shadow.bias = -0.0005; light.shadow.normalBias = 0.03;
+            light.shadow.radius = 2.5 + soft * 4.5;
+            if ('blurSamples' in light.shadow) light.shadow.blurSamples = 10 + Math.round(soft * 4);
+          }
+        }
+        if (targetObj) { light.target = targetObj; this.studioGroup.add(targetObj); }
+        this.studioGroup.add(light);
+      });
+    }
+    this.scene.traverse((o) => { if (o.isMesh && o.material) { const ms = Array.isArray(o.material) ? o.material : [o.material]; ms.forEach((m) => { if (m) m.needsUpdate = true; }); } });
+  }
 
-    const fill = new THREE.PointLight(0xffffff, 12, 18, 2);
-    fill.position.set(-2.5, 2.4, 3.5);
-    this.scene.add(fill);
+  _applyEnvironment(sc, env, isCustom) {
+    const st = this._envState;
+    if (!isCustom) {
+      st.token = (st.token || 0) + 1; st.loading = false;
+      this.scene.environment = this.roomEnv;
+      this.scene.environmentIntensity = env.envInt;
+      this.scene.background = null;
+      this.scene.backgroundIntensity = 1;
+      return;
+    }
+    const file = String(sc.envFile || '');
+    const inten = Math.max(0.2, Math.min(3, Number(sc.envIntensity) || 1));
+    if (!file) { this._envFallback(env); return; }
+    if (st.file === file && (st.tex || st.loading)) {
+      if (st.tex) { this.scene.environment = st.pmrem || this.roomEnv; this.scene.environmentIntensity = inten; this.scene.background = st.tex; this.scene.backgroundIntensity = inten; }
+      return;
+    }
+    st.file = file; st.loading = true; const token = ++st.token;
+    st.tex = null; st.pmrem = null;
+    const loader = new THREE.TextureLoader();
+    loader.load('/api/hdri/preview?name=' + encodeURIComponent(file), (tex) => {
+      if (token !== st.token) { tex.dispose(); return; }
+      tex.mapping = THREE.EquirectangularReflectionMapping;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      const pm = new THREE.PMREMGenerator(this.renderer);
+      let envTex = null;
+      try { envTex = pm.fromEquirectangular(tex).texture; } catch (e) { console.error(e); }
+      pm.dispose();
+      st.tex = tex; st.pmrem = envTex; st.loading = false;
+      this.scene.environment = envTex || this.roomEnv;
+      this.scene.background = tex;
+      const cur = this.sceneState || sc;
+      const i2 = Math.max(0.2, Math.min(3, Number(cur.envIntensity) || 1));
+      this.scene.environmentIntensity = i2; this.scene.backgroundIntensity = i2;
+      this.backdrop.visible = false;
+      this._histValid = false;
+    }, undefined, (err) => {
+      if (token !== st.token) return;
+      st.loading = false; st.tex = null; st.pmrem = null;
+      console.error('custom env load failed', err);
+      if (typeof toast === 'function') toast('自定义环境贴图加载失败，已回退到暗棚', 'err');
+      this._envFallback(env);
+    });
+    // while loading use a neutral copy of the fallback environment
+    this.scene.environment = this.roomEnv; this.scene.environmentIntensity = env.envInt; this.scene.background = null;
+  }
+
+  _envFallback(env) {
+    this.scene.environment = this.roomEnv;
+    this.scene.environmentIntensity = env.envInt;
+    this.scene.background = null;
+    this.backdrop.visible = true;
+  }
+
+  _ensureRT(w, h) {
+    const dpr = this.renderer.getPixelRatio();
+    const rw = Math.max(64, Math.floor(w * dpr)), rh = Math.max(64, Math.floor(h * dpr));
+    if (this.rt && this.rt.width === rw && this.rt.height === rh) return;
+    const disposeRT = (t) => { if (!t) return; if (t.depthTexture) t.depthTexture.dispose(); t.dispose(); };
+    disposeRT(this.rt); disposeRT(this.glassRT); disposeRT(this.compRT[0]); disposeRT(this.compRT[1]);
+    const dt = new THREE.DepthTexture(rw, rh);
+    dt.format = THREE.DepthFormat; dt.type = THREE.UnsignedIntType;
+    dt.minFilter = THREE.NearestFilter; dt.magFilter = THREE.NearestFilter;
+    this.rt = new THREE.WebGLRenderTarget(rw, rh, { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, format: THREE.RGBAFormat, type: THREE.UnsignedByteType, depthBuffer: true, depthTexture: dt });
+    this.rt.texture.colorSpace = THREE.SRGBColorSpace;
+    const gw = Math.max(64, rw >> 1), gh = Math.max(64, rh >> 1);
+    this.glassRT = new THREE.WebGLRenderTarget(gw, gh, { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, format: THREE.RGBAFormat, type: THREE.UnsignedByteType, depthBuffer: true });
+    this.glassRT.texture.colorSpace = THREE.NoColorSpace;
+    const hf = (this.renderer.capabilities.isWebGL2 && this.renderer.extensions.has('EXT_color_buffer_float')) ? THREE.HalfFloatType : THREE.UnsignedByteType;
+    const mkComp = () => {
+      const t = new THREE.WebGLRenderTarget(rw, rh, { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, format: THREE.RGBAFormat, type: hf, depthBuffer: false });
+      t.texture.colorSpace = THREE.NoColorSpace;
+      return t;
+    };
+    this.compRT = [mkComp(), mkComp()];
+    this.compIdx = 0; this._histValid = false;
+    const u = this.compMat.uniforms;
+    u.tDiffuse.value = this.rt.texture; u.tDepth.value = dt; u.tGlass.value = this.glassRT.texture;
+    u.uTexel.value.set(1 / rw, 1 / rh); u.uSize.value.set(rw, rh);
+    u.uNear.value = this.camera.near; u.uFar.value = this.camera.far;
+  }
+
+  _renderGlassMask() {
+    if (!this.glassRT || !this.rt) return;
+    const car = this.carGroup;
+    const savedMeshes = [], savedVis = [];
+    for (const ch of this.scene.children) { if (ch !== car) { savedVis.push([ch, ch.visible]); ch.visible = false; } }
+    for (const fg of [this.lightGroup, this.underglowGroup, this.fxGroup, this.particleGroup]) { savedVis.push([fg, fg.visible]); fg.visible = false; }
+    car.traverse((o) => {
+      if (!o.isMesh) return;
+      savedMeshes.push([o, o.material]);
+      o.material = o.userData && o.userData.glassMatName ? this._glassMaskWhite : this._glassMaskBlack;
+    });
+    const r = this.renderer;
+    const prevColor = r.getClearColor(new THREE.Color()), prevAlpha = r.getClearAlpha();
+    r.setClearColor(0x000000, 1);
+    r.setRenderTarget(this.glassRT);
+    r.clear();
+    r.render(this.scene, this.camera);
+    r.setClearColor(prevColor, prevAlpha);
+    for (const [o, m] of savedMeshes) o.material = m;
+    for (const [o, v] of savedVis) o.visible = v;
+  }
+
+  _renderFrame(opts = {}) {
+    const w = opts.width || this.stage.clientWidth || 800, h = opts.height || this.stage.clientHeight || 500;
+    if (!this.rt) this._ensureRT(w, h);
+    const r = this.renderer, u = this.compMat.uniforms;
+    this._ensureRT(w, h);
+    const photoOn = opts.capture || this.photo.active;
+    const prePhoto = (typeof S !== 'undefined' && S.photo) ? S.photo : null;
+    const taaOn = this.taaEnabled && !opts.capture && !(photoOn && prePhoto && Number(prePhoto.aperture) > 0.001);
+    // subpixel jitter for temporal AA (Halton 2,3)
+    if (taaOn) {
+      const j = Viewer._halton(this._taaFrame++, 2, 3);
+      this.camera.setViewOffset(w, h, j[0] - 0.5, j[1] - 0.5, w, h);
+    } else {
+      this.camera.clearViewOffset();
+    }
+    this.camera.updateProjectionMatrix();
+    r.setRenderTarget(this.rt);
+    r.clear();
+    r.render(this.scene, this.camera);
+    if (!taaOn) { this.camera.clearViewOffset(); this.camera.updateProjectionMatrix(); }
+    // glass mask pass (uses unjittered projection for stable edge sampling)
+    if (this.aoEnabled || true) this._renderGlassMask();
+    if (taaOn) { this.camera.clearViewOffset(); this.camera.updateProjectionMatrix(); }
+    const p = (typeof S !== 'undefined' && S.photo) ? S.photo : null;
+    const dof = !!(photoOn && p && Number(p.aperture) > 0.001);
+    // camera change detection for TAA history weight
+    let moving = false;
+    if (this._prevCamPos.distanceToSquared(this.camera.position) > 2e-4 || this._prevCamQuat.angleTo(this.camera.quaternion) > 0.0015) moving = true;
+    const prev = this.compRT[1 - this.compIdx];
+    const cur = this.compRT[this.compIdx];
+    u.tHistory.value = prev.texture;
+    u.tDiffuse.value = this.rt.texture;
+    u.tGlass.value = this.glassRT.texture;
+    u.uAO.value = this.aoEnabled ? 1 : 0;
+    u.uAOStrength.value = Number(this.aoStrength) || 1.2;
+    u.uGlass.value = 1;
+    u.uTAA.value = taaOn ? 1 : 0;
+    u.uHistoryOk.value = this._histValid ? 1 : 0;
+    u.uBlend.value = moving ? 0.42 : 0.12;
+    u.uAperture.value = dof ? Number(p.aperture) : 0;
+    u.uFocus.value = dof ? Math.max(0.4, Number(p.focus) || 6) : 10;
+    this.postQuad.material = this.compMat;
+    r.setRenderTarget(cur);
+    r.render(this.postScene, this.postCam);
+    this.postQuad.material = this.blitMat;
+    this.blitMat.uniforms.tDiffuse.value = cur.texture;
+    r.setRenderTarget(null);
+    r.render(this.postScene, this.postCam);
+    this.postQuad.material = this.compMat;
+    this.compIdx = 1 - this.compIdx;
+    this._prevCamPos.copy(this.camera.position);
+    this._prevCamQuat.copy(this.camera.quaternion);
+    this._histValid = taaOn;
+  }
+
+  static _halton(i, b1, b2) {
+    const f = (idx, base) => { let r = 0, f = 1 / base, n = idx + 1; while (n > 0) { r += f * (n % base); n = Math.floor(n / base); f /= base; } return r; };
+    return [f(i, b1), f(i, b2)];
   }
 
   resize() {
@@ -193,26 +898,60 @@ class Viewer {
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    if (this.rt) this._ensureRT(w, h);
   }
 
   _tick() {
     requestAnimationFrame(this._tick);
     const now = performance.now();
+    const dt = Math.min(0.1, (now - (this._lastTick || now)) / 1000);
+    this._lastTick = now;
     if (this.anim && this.anim.playing && this.anim.anim && this.anim.parsed) {
-      const dt = Math.min(0.1, (now - (this.anim.lastTick || now)) / 1000);
       this.anim.lastTick = now;
       const dur = Math.max(0.033, this.anim.duration);
-      let t = this.anim.time + dt * this.anim.speed;
-      if (t >= dur) {
+      const dir = this.anim.direction || 1;
+      let t = this.anim.time + dt * this.anim.speed * dir;
+      if (dir > 0 && t >= dur) {
         if (this.anim.loop) t = t % dur;
         else { t = dur; this.anim.playing = false; }
+      } else if (dir < 0 && t <= 0) {
+        if (this.anim.loop) t = dur + (t % dur);
+        else { t = 0; this.anim.playing = false; }
       }
-      this.anim.time = t;
-      this.applyAnimationFrame(t * this.anim.fps);
+      this.anim.time = Math.max(0, Math.min(dur, t));
+      this.applyAnimationFrame(this.anim.time * this.anim.fps);
       if (this.onAnimFrame) this.onAnimFrame(this.animInfo());
     } else if (this.anim) {
       this.anim.lastTick = now;
     }
+    // advance additional animation layers (multi-slot combo / sequential playback)
+    let layerMoved = false;
+    if (this.layers && this.layers.length) {
+      for (const L of this.layers) {
+        if (!L.playing || !L.parsed) continue;
+        const dur = Math.max(0.033, L.duration);
+        const dir = L.direction || 1;
+        let t = L.time + dt * (L.speed || 1) * dir;
+        let done = false;
+        if (dir > 0 && t >= dur) {
+          if (L.loop) t = t % dur; else { t = dur; L.playing = false; done = true; }
+        } else if (dir < 0 && t <= 0) {
+          if (L.loop) t = dur + (t % dur); else { t = 0; L.playing = false; done = true; }
+        }
+        L.time = Math.max(0, Math.min(dur, t));
+        layerMoved = true;
+        if (done) { const r = L._resolve; L._resolve = null; if (r) r(L); if (this.onSlotsChange) this.onSlotsChange(); }
+      }
+    }
+    const primaryPlaying = !!(this.anim && this.anim.playing && this.anim.parsed);
+    if (layerMoved && !primaryPlaying) {
+      this._composePose();
+      if (this.onAnimFrame && this.anim && this.anim.anim) this.onAnimFrame(this.animInfo());
+    }
+    this._tickDoors(dt, now);
+    this._tickParticles(dt, now);
+    this._tickGlowSprites();
+    this._tickPhoto(dt);
     if (this.tween) {
       const t = Math.min(1, (performance.now() - this.tween.time0) / this.tween.ms);
       const e = 1 - Math.pow(1 - t, 3);
@@ -220,8 +959,9 @@ class Viewer {
       this.controls.target.lerpVectors(this.tween.v0, this.tween.v1, e);
       if (t >= 1) this.tween = null;
     }
-    this.controls.update();
-    this.renderer.render(this.scene, this.camera);
+    if (!this.photo.active) this.controls.update();
+    else this._controlPhotoCamera(dt);
+    this._renderFrame();
   }
 
   _tex(url, nonColor, alpha, channel = 0) {
@@ -289,55 +1029,143 @@ class Viewer {
     return t;
   }
 
+  _b64json(obj) {
+    return btoa(unescape(encodeURIComponent(JSON.stringify(obj)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  _lightEmitUrl(spec, st, cols) {
+    const files = spec.files || {};
+    const onRel = files.emissive, maskRel = files.mask;
+    if (!onRel || !maskRel) return null;
+    const stStr = [st.head ? 1 : 0, st.tail ? 1 : 0, st.reverse ? 1 : 0].join(',');
+    const c = { head: cols.head || '#ffffff', tail: cols.tail || '#ff2a1a', reverse: cols.reverse || '#ffffff' };
+    return '/api/tex?p=' + encodeURIComponent(onRel) + '&mode=lightEmit&m=' + encodeURIComponent(maskRel)
+      + '&st=' + stStr + '&c=' + this._b64json(c) + '&size=1024';
+  }
+
+  _interiorEmitUrl(spec, color) {
+    const ie = spec.interiorEmissive;
+    if (!ie || !ie.diffuse || !ie.arm) return null;
+    return '/api/tex?p=' + encodeURIComponent(ie.diffuse) + '&mode=intEmit&m=' + encodeURIComponent(ie.arm)
+      + '&c=' + this._b64json({ color: color || '#ffd8a8', strength: 1 }) + '&size=1024';
+  }
+
+  _alphaTileUrls(spec, at) {
+    const files = spec.files || {};
+    const q = '&mode=alphaTile&t=' + at.tiles + '&s=' + at.size;
+    return {
+      diffuse: files.diffuse ? ('/api/tex?p=' + encodeURIComponent(files.diffuse) + q + '&a=1') : null,
+      normal: files.normal ? ('/api/tex?p=' + encodeURIComponent(files.normal) + q) : null,
+    };
+  }
+
+  _configurePaint(mat, p) {
+    const type = PAINT_TYPE_LABELS[p.type] ? p.type : 'metallic';
+    mat.color.set(p.color || '#c0392b');
+    mat.metalness = p.metallic ?? 0.72;
+    mat.roughness = p.roughness ?? 0.27;
+    mat.clearcoat = p.clearcoat ?? 0.85;
+    mat.clearcoatRoughness = p.clearcoatRoughness ?? 0.06;
+    mat.sheen = 0; mat.sheenRoughness = 0.35; mat.iridescence = 0;
+    if (type === 'solid') {
+      mat.metalness = Math.min(mat.metalness, 0.12); mat.roughness = Math.max(mat.roughness, 0.38);
+      mat.clearcoat = Math.min(mat.clearcoat, 0.5);
+    } else if (type === 'pearl') {
+      mat.metalness = Math.min(mat.metalness, 0.5); mat.roughness = 0.24;
+      mat.sheen = 1.0; mat.sheenRoughness = 0.28; mat.sheenColor.set(p.color2 || '#ffffff'); mat.iridescence = 0.25; mat.iridescenceIOR = 1.4;
+    } else if (type === 'matte') {
+      mat.metalness = 0.04; mat.roughness = Math.max(0.62, mat.roughness); mat.clearcoat = 0;
+    } else if (type === 'chameleon') {
+      mat.metalness = Math.max(0.75, mat.metalness); mat.roughness = 0.2;
+      mat.sheen = 1.0; mat.sheenRoughness = 0.22; mat.sheenColor.set(p.color2 || '#ffffff'); mat.iridescence = 0.65; mat.iridescenceIOR = 1.5;
+    }
+    mat.envMapIntensity = 1.25;
+    mat.needsUpdate = true;
+  }
+
+  paintMaterial(name) {
+    if (this.paintMats.has(name)) {
+      const m = this.paintMats.get(name);
+      const p = (this.paintCfg && this.paintCfg[name]) || null;
+      if (p) this._configurePaint(m, p);
+      return m;
+    }
+    const mat = new THREE.MeshPhysicalMaterial({ color: new THREE.Color('#c0392b'), metalness: 0.72, roughness: 0.27, clearcoat: 0.85, clearcoatRoughness: 0.06, envMapIntensity: 1.25 });
+    mat.name = name;
+    this.paintMats.set(name, mat);
+    const p = (this.paintCfg && this.paintCfg[name]) || null;
+    if (p) this._configurePaint(mat, p);
+    return mat;
+  }
+
+  setPaints(paintsCfg, primaryHex) {
+    this.paintCfg = paintsCfg || {};
+    if (primaryHex) this.paintMat.color.set(primaryHex);
+    for (const [name, mat] of this.paintMats) {
+      const p = this.paintCfg[name];
+      if (p) this._configurePaint(mat, p);
+    }
+    if (this.accentRing) this.accentRing.color.set(S && S.theme ? S.theme.accent : '#ff5b1f');
+  }
+
   material(name, opts = {}) {
-    const spec0 = (this.manifest && this.manifest.materials[name]) || null;
-    const isGlass0 = !!(spec0 && (spec0.kind || 'detail') === 'glass');
-    const gkeys = ['front', 'rear', 'window'];
-    const gcolors = isGlass0 ? normGlassColors({ glassColors: opts.glassColors || {} }) : null;
-    const anyCustomGlass = !!isGlass0 && !!(gcolors.front || gcolors.rear || gcolors.window);
-    const plateTex = (!isGlass0 && opts.plateTex && opts.plateTex.url) ? opts.plateTex : null;
-    const gcKey = isGlass0 ? gkeys.map((k) => gcolors[k] || '-').join(',') : '';
-    const cacheKey = isGlass0 ? `${name}|gc:${gcKey}` : (plateTex ? `${name}|pt:${plateTex.id}` : name);
-    if (this.matCache.has(cacheKey)) return this.matCache.get(cacheKey);
-    const spec = spec0;
-    let mat;
+    const spec = (this.manifest && this.manifest.materials[name]) || null;
     if (!spec) {
-      mat = new THREE.MeshStandardMaterial({ color: 0x1c1e24, metalness: 0.4, roughness: 0.5 });
-      mat.name = name;
-      this.matCache.set(cacheKey, mat);
-      return mat;
+      const key = 'missing|' + name;
+      if (this.matCache.has(key)) return this.matCache.get(key);
+      const mat = new THREE.MeshStandardMaterial({ color: 0x1c1e24, metalness: 0.4, roughness: 0.5 });
+      mat.name = name; this.matCache.set(key, mat); return mat;
     }
     const kind = spec.kind || 'detail';
-    const maps = plateTex ? Object.assign({}, spec.maps || {}, { diffuse: plateTex.url }) : (spec.maps || {});
+    if (kind === 'paint') return this.paintMaterial(name);
+
+    const isGlass = kind === 'glass';
+    const gkeys = ['front', 'rear', 'window'];
+    const gcolors = isGlass ? normGlassColors({ glassColors: opts.glassColors || {} }) : null;
+    const anyCustomGlass = !!isGlass && !!(gcolors.front || gcolors.rear || gcolors.window);
+    const plateTex = (opts.plateTex && opts.plateTex.url) ? opts.plateTex : null;
+    const alphaTile = (kind === 'alpha' && spec.alphaTileCandidate && this.alphaTileCfg && this.alphaTileCfg[name] && this.alphaTileCfg[name].enabled)
+      ? this.alphaTileCfg[name] : null;
+    const lightState = kind === 'light' ? (opts.lightState || null) : null;
+    const lightActive = !!(lightState && (lightState.head || lightState.tail || lightState.reverse));
+    const lightCols = (opts.lightColors && typeof opts.lightColors === 'object') ? opts.lightColors : {};
+    const interiorOn = !!(kind === 'detail' && spec.interiorEmissive && opts.interiorOn);
+    const interiorColor = opts.interiorColor || '#ffd8a8';
+    const gcKey = isGlass ? gkeys.map((k) => gcolors[k] || '-').join(',') : '';
+    const keyParts = [name];
+    if (isGlass) keyParts.push('gc:' + gcKey);
+    if (plateTex) keyParts.push('pt:' + plateTex.id);
+    if (alphaTile) keyParts.push('at:' + alphaTile.tiles + ':' + alphaTile.size + ':' + (alphaTile.uv != null ? alphaTile.uv : 0));
+    if (lightActive) keyParts.push('lg:' + [lightState.head ? 1 : 0, lightState.tail ? 1 : 0, lightState.reverse ? 1 : 0].join('') + ':' + (lightCols.head || '') + ':' + (lightCols.tail || '') + ':' + (lightCols.reverse || ''));
+    if (interiorOn) keyParts.push('in:' + interiorColor);
+    const cacheKey = keyParts.join('|');
+    if (this.matCache.has(cacheKey)) return this.matCache.get(cacheKey);
+
+    const maps = plateTex ? Object.assign({}, spec.maps || {}, { diffuse: plateTex.url }) : Object.assign({}, spec.maps || {});
+    if (alphaTile) {
+      const tu = this._alphaTileUrls(spec, alphaTile);
+      if (tu.diffuse) maps.diffuse = tu.diffuse;
+      if (tu.normal) maps.normal = tu.normal;
+    }
     const uvSpec = spec.uv || {};
     const hooks = [];
     let customTintEntry = null;
-    if (kind === 'paint') {
-      this.matCache.set(cacheKey, this.paintMat);
-      return this.paintMat;
-    }
-    const load = (slot, nonColor, alpha) => {
+    const load = (slot, nonColor, alpha, chOverride) => {
       const url = maps[slot];
       if (!url) return null;
-      const ch = Number(uvSpec[slot] != null ? uvSpec[slot] : 0);
+      const ch = Number(chOverride != null ? chOverride : (uvSpec[slot] != null ? uvSpec[slot] : 0));
       const e = this._tex(url, nonColor, alpha, ch);
       if (e) hooks.push(e);
       return e;
     };
     const useArm = !!maps.arm && spec.useArm !== false;
+    let mat;
 
     if (kind === 'glass') {
       const c = (spec.baseColor || [0.109, 0.141, 0.162]).map((x) => Math.max(0.0, x));
-      // glassTint / glassAlpha are baked from TEX_Glass_Mask channels + MAT_Glass props
-      // (R = whole-car glass/frame, G = front lamp glass, B = rear lamp glass, none = clear
-      // front glass); glass textures use UV1 (channel 1).  Custom colours are applied *per
-      // channel* by the server baker (gc=...) into the tint map, so one material can tint only
-      // the selected region while the glassAlpha opacity map stays untouched.
       const anyCustom = anyCustomGlass;
       const hasTint = !!maps.glassTint;
       const hasAlpha = !!maps.glassAlpha;
-      // While textures load, use the original MAT_Glass clear colour (never flat white):
-      // the default baked tint is shown first and then swapped for the masked custom tint.
       const baseColor = new THREE.Color().setRGB(c[0], c[1], c[2], THREE.SRGBColorSpace);
       const fallbackColor = hasTint ? baseColor
         : (anyCustom ? new THREE.Color(gcolors.window || gcolors.front || gcolors.rear || '#1c2028') : baseColor);
@@ -348,41 +1176,44 @@ class Viewer {
         clearcoat: 1.0, clearcoatRoughness: 0.03, envMapIntensity: 1.2, depthWrite: false, side: THREE.DoubleSide,
       });
       const n = load('normal', true, false); if (n) mat._normal = n;
-      if (hasAlpha) {
-        const ga = load('glassAlpha', true, false); if (ga) mat._glassAlpha = ga;
-      }
+      if (hasAlpha) { const ga = load('glassAlpha', true, false); if (ga) mat._glassAlpha = ga; }
       if (hasTint) {
         const chT = Number(uvSpec.glassTint != null ? uvSpec.glassTint : 1);
-        // Placeholder: default baked tint (cached from the stock render) until custom arrives.
         const baseTint = load('glassTint', false, false);
         if (baseTint) mat._glassTint = baseTint;
         if (anyCustom) {
           let tintUrl = maps.glassTint;
           const gcObj = {};
           for (const k of gkeys) gcObj[k] = gcolors[k] || null;
-          const b64 = btoa(JSON.stringify(gcObj)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-          tintUrl += (tintUrl.includes('?') ? '&' : '?') + 'gc=' + b64;
+          tintUrl += (tintUrl.includes('?') ? '&' : '?') + 'gc=' + this._b64json(gcObj);
           customTintEntry = this._tex(tintUrl, false, false, chT);
         }
       }
     } else if (kind === 'light') {
       mat = new THREE.MeshStandardMaterial({
         color: 0xffffff, metalness: useArm ? 1.0 : 0.15, roughness: useArm ? 1.0 : 0.2,
-        emissive: new THREE.Color().setRGB(...(spec.emissive || [1, 0.95, 0.86]), THREE.SRGBColorSpace),
-        emissiveIntensity: spec.emissiveStrength == null ? 2.0 : spec.emissiveStrength, side: THREE.DoubleSide,
+        emissive: new THREE.Color(0x000000), emissiveIntensity: 0,
+        side: THREE.DoubleSide,
       });
       const d = load('diffuse', false, false); if (d) mat._map = d;
-      const e = load('emissive', false, false); if (e) mat._emissive = e;
-      const n = load('normal', true, false); if (n) { mat._normal = n; }
+      const n = load('normal', true, false); if (n) mat._normal = n;
       if (useArm) { const a = load('arm', true, false); if (a) mat._arm = a; }
+      if (lightActive) {
+        const url = this._lightEmitUrl(spec, lightState, lightCols);
+        if (url) {
+          const entry = this._tex(url, false, false, 0);
+          if (entry) { this._attachEmit(mat, entry, 2.4); }
+        }
+      }
     } else if (kind === 'alpha') {
       mat = new THREE.MeshStandardMaterial({
         color: 0xffffff, metalness: spec.metallic == null ? 0.5 : spec.metallic,
         roughness: spec.roughness == null ? 0.55 : spec.roughness,
         alphaTest: spec.alphaTest == null ? 0.35 : spec.alphaTest, side: THREE.DoubleSide, transparent: false,
       });
-      const d = load('diffuse', false, true); if (d) mat._map = d;
-      const n = load('normal', true, false); if (n) mat._normal = n;
+      const auv = alphaTile ? (alphaTile.uv != null ? alphaTile.uv : 0) : null;
+      const d = load('diffuse', false, true, auv); if (d) mat._map = d;
+      const n = load('normal', true, false, auv); if (n) mat._normal = n;
     } else if (kind === 'carbon') {
       const hasTex = !!maps.carbonBase;
       mat = new THREE.MeshPhysicalMaterial({
@@ -399,7 +1230,6 @@ class Viewer {
         const cm = load('carbonMetal', true, false); if (cm) mat._metal = cm;
       }
     } else {
-      // detail / wheel
       mat = new THREE.MeshStandardMaterial({
         color: maps.diffuse ? new THREE.Color(0xffffff) : new THREE.Color().setRGB(...(spec.baseColor || [0.3, 0.3, 0.3]), THREE.SRGBColorSpace),
         metalness: useArm ? 1.0 : (spec.metallic == null ? 0.3 : spec.metallic),
@@ -413,41 +1243,41 @@ class Viewer {
         if (a) mat._arm = a;
         else { mat.metalness = spec.metallic == null ? 0.3 : spec.metallic; mat.roughness = spec.roughness == null ? 0.5 : spec.roughness; }
       }
+      if (interiorOn) {
+        const url = this._interiorEmitUrl(spec, interiorColor);
+        if (url) { const entry = this._tex(url, false, false, 0); if (entry) this._attachEmit(mat, entry, 2.4); }
+      }
     }
     const applyBase = () => {
       if (mat._map) { const t = mat._map.tex; if (t) { mat.map = t; mat.needsUpdate = true; } }
-      if (mat._emissive) { const t = mat._emissive.tex; if (t) { mat.emissiveMap = t; mat.emissive.set(0xffffff); mat.needsUpdate = true; } }
       if (mat._normal) { const t = mat._normal.tex; if (t) { mat.normalMap = t; mat.needsUpdate = true; } }
       if (mat._rough) { const t = mat._rough.tex; if (t) { mat.roughnessMap = t; mat.roughness = 1.0; mat.needsUpdate = true; } }
       if (mat._metal) { const t = mat._metal.tex; if (t) { mat.metalnessMap = t; mat.metalness = 1.0; mat.needsUpdate = true; } }
-      if (mat._glassTint) {
-        const t = mat._glassTint.tex;
-        if (t) { mat.map = t; mat.color.set(0xffffff); mat.needsUpdate = true; }
-      }
-      if (mat._glassAlpha) {
-        const t = mat._glassAlpha.tex;
-        if (t) { mat.alphaMap = t; mat.opacity = 1.0; mat.transparent = true; mat.needsUpdate = true; }
-      }
+      if (mat._glassTint) { const t = mat._glassTint.tex; if (t) { mat.map = t; mat.color.set(0xffffff); mat.needsUpdate = true; } }
+      if (mat._glassAlpha) { const t = mat._glassAlpha.tex; if (t) { mat.alphaMap = t; mat.opacity = 1.0; mat.transparent = true; mat.needsUpdate = true; } }
       if (mat._arm) {
         const t = mat._arm.tex;
-        if (t) {
-          // Packed ARM: R=AO, G=Roughness, B=Metallic (uv channel stored on the texture).
-          // Roughness/Metallic use G/B; AO stays subtle (kept out of the base color like the reference scene).
-          mat.roughnessMap = t; mat.metalnessMap = t;
-          mat.roughness = 1.0; mat.metalness = 1.0; mat.needsUpdate = true;
-        }
+        if (t) { mat.roughnessMap = t; mat.metalnessMap = t; mat.roughness = 1.0; mat.metalness = 1.0; mat.needsUpdate = true; }
       }
     };
     applyBase();
     for (const h of hooks) if (!h.tex) h.cbs.push(() => applyBase());
     if (customTintEntry) {
-      // Swap from the placeholder default tint to the mask-coloured tint once it is ready.
       const swapCustom = () => { mat._glassTint = customTintEntry; applyBase(); };
       if (customTintEntry.tex) swapCustom(); else customTintEntry.cbs.push(swapCustom);
     }
-    mat.name = anyCustomGlass ? `${name} (glass custom)` : (plateTex ? `${name} (${plateTex.id || 'tex'})` : name);
+    mat.name = anyCustomGlass ? `${name} (glass custom)` : (plateTex ? `${name} (${plateTex.id || 'tex'})` : (alphaTile ? `${name} (预平铺 ${alphaTile.tiles}×)` : name));
     this.matCache.set(cacheKey, mat);
     return mat;
+  }
+
+  _attachEmit(mat, entry, intensity) {
+    mat.emissive.set(0xffffff);
+    mat.emissiveIntensity = intensity;
+    const apply = () => {
+      if (entry.tex) { mat.emissiveMap = entry.tex; mat.needsUpdate = true; }
+    };
+    if (entry.tex) apply(); else entry.cbs.push(apply);
   }
 
   loadPart(id) {
@@ -536,10 +1366,14 @@ class Viewer {
 
   _addEntry(entry, matrix, parent, opts = {}) {
     const gspec = entry.matName && this.manifest && this.manifest.materials[entry.matName];
-    const isGlass = !!(gspec && gspec.kind === 'glass');
-    const mat = this.material(entry.matName || '', isGlass
-      ? { glassColors: opts.glassColors || this.glassColors }
-      : (opts.plateTex ? { plateTex: opts.plateTex } : {}));
+    const kind = gspec ? (gspec.kind || 'detail') : '';
+    const isGlass = kind === 'glass';
+    const matOpts = {};
+    if (isGlass) matOpts.glassColors = opts.glassColors || this.glassColors;
+    else if (opts.plateTex) matOpts.plateTex = opts.plateTex;
+    if (kind === 'light') { matOpts.lightState = this.lightState; matOpts.lightColors = this.lightColors; }
+    if (kind === 'detail' && gspec.interiorEmissive) { matOpts.interiorOn = !!(this.lightState && this.lightState.interior); matOpts.interiorColor = this.lightColors.interior; }
+    const mat = this.material(entry.matName || '', matOpts);
     let mesh;
     if (entry.skin && opts.skinned) {
       mesh = this._makeSkinned(entry, mat, parent, matrix);
@@ -552,11 +1386,501 @@ class Viewer {
       mesh.frustumCulled = false;
       parent.add(mesh);
     }
-    if (isGlass) {
-      mesh.userData.glassMatName = entry.matName;
-    }
+    if (isGlass) mesh.userData.glassMatName = entry.matName;
+    if (kind === 'light') mesh.userData.lightMatName = entry.matName;
+    if (kind === 'detail' && gspec.interiorEmissive) mesh.userData.interiorMatName = entry.matName;
+    if (kind === 'paint') mesh.userData.paintMatName = entry.matName;
+    if (kind === 'alpha' && gspec.alphaTileCandidate) mesh.userData.alphaMatName = entry.matName;
     return mesh;
   }
+
+  refreshLightMaterials() {
+    const ls = this.lightState || {};
+    const lc = this.lightColors || {};
+    this.carGroup.traverse((o) => {
+      if (!o.isMesh || !o.userData) return;
+      if (o.userData.lightMatName) {
+        o.material = this.material(o.userData.lightMatName, { lightState: ls, lightColors: lc });
+      } else if (o.userData.interiorMatName) {
+        o.material = this.material(o.userData.interiorMatName, { interiorOn: !!ls.interior, interiorColor: lc.interior || '#ffd8a8' });
+      }
+    });
+    this.scene.updateMatrixWorld(true);
+  }
+
+  refreshAlphaMaterials() {
+    this.matCache.clear();
+    this.carGroup.traverse((o) => {
+      if (!o.isMesh || !o.userData || !o.userData.alphaMatName) return;
+      const nm = o.userData.alphaMatName;
+      o.material = this.material(nm, {});
+    });
+    this.scene.updateMatrixWorld(true);
+  }
+
+  refreshPaintMaterials() {
+    for (const [name, mat] of this.paintMats) {
+      const p = this.paintCfg && this.paintCfg[name];
+      if (p) this._configurePaint(mat, p);
+    }
+  }
+
+  _glowTexture() {
+    if (this._glowTex) return this._glowTex;
+    const cv = document.createElement('canvas'); cv.width = cv.height = 128;
+    const ctx = cv.getContext('2d');
+    const g = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
+    g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(0.35, 'rgba(255,255,255,0.55)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, 128, 128);
+    this._glowTex = new THREE.CanvasTexture(cv); this._glowTex.colorSpace = THREE.SRGBColorSpace;
+    return this._glowTex;
+  }
+
+  _smokeTexture() {
+    if (this._smokeTex) return this._smokeTex;
+    const cv = document.createElement('canvas'); cv.width = cv.height = 64;
+    const ctx = cv.getContext('2d');
+    const g = ctx.createRadialGradient(32, 32, 2, 32, 32, 32);
+    g.addColorStop(0, 'rgba(255,255,255,0.85)'); g.addColorStop(0.5, 'rgba(255,255,255,0.35)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, 64, 64);
+    this._smokeTex = new THREE.CanvasTexture(cv); this._smokeTex.colorSpace = THREE.SRGBColorSpace;
+    return this._smokeTex;
+  }
+
+  _flameTexture(variant = 0) {
+    if (!this._flameTexs) this._flameTexs = {};
+    if (this._flameTexs[variant]) return this._flameTexs[variant];
+    const S1 = 128;
+    const cv = document.createElement('canvas'); cv.width = cv.height = S1;
+    const ctx = cv.getContext('2d');
+    ctx.clearRect(0, 0, S1, S1);
+    const tongue = (cx, baseY, tipY, w, colStops) => {
+      const g = ctx.createLinearGradient(0, tipY, 0, baseY);
+      colStops.forEach(([o, c]) => g.addColorStop(o, c));
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.moveTo(cx, tipY);
+      ctx.bezierCurveTo(cx + w * 0.55, tipY + (baseY - tipY) * 0.35, cx + w * 1.02, baseY - (baseY - tipY) * 0.18, cx + w * 0.42, baseY);
+      ctx.quadraticCurveTo(cx, baseY + w * 0.22, cx - w * 0.46, baseY);
+      ctx.bezierCurveTo(cx - w * 1.05, baseY - (baseY - tipY) * 0.16, cx - w * 0.5, tipY + (baseY - tipY) * 0.32, cx, tipY);
+      ctx.closePath(); ctx.fill();
+    };
+    const off = variant ? 6 : -5;
+    // outer orange flame body
+    tongue(64 + off * 0.3, 118, 8, 34, [[0, 'rgba(255,120,10,0)'], [0.08, 'rgba(255,105,10,0.92)'], [0.45, 'rgba(255,150,30,0.98)'], [1, 'rgba(255,92,12,0.95)']]);
+    // side tongue
+    tongue(64 - 20 + off, 116, 38, 19, [[0, 'rgba(255,80,0,0)'], [0.15, 'rgba(255,96,8,0.85)'], [0.7, 'rgba(255,140,25,0.92)'], [1, 'rgba(255,86,10,0.9)']]);
+    tongue(64 + 22 - off, 117, 44, 16, [[0, 'rgba(255,80,0,0)'], [0.15, 'rgba(255,100,10,0.8)'], [0.7, 'rgba(255,150,30,0.9)'], [1, 'rgba(255,86,10,0.9)']]);
+    // bright yellow-white core
+    tongue(64 + off * 0.2, 112, 44, 17, [[0, 'rgba(255,240,180,0)'], [0.12, 'rgba(255,236,170,0.95)'], [0.55, 'rgba(255,214,110,0.98)'], [1, 'rgba(255,168,48,0.95)']]);
+    // hot inner core
+    tongue(64, 108, 70, 8, [[0, 'rgba(255,255,245,0)'], [0.2, 'rgba(255,252,232,1)'], [1, 'rgba(255,236,170,0.95)']]);
+    // blue base
+    const gb = ctx.createRadialGradient(64, 114, 1, 64, 114, 22);
+    gb.addColorStop(0, 'rgba(150,205,255,0.9)'); gb.addColorStop(0.55, 'rgba(70,140,255,0.55)'); gb.addColorStop(1, 'rgba(40,90,255,0)');
+    ctx.fillStyle = gb; ctx.beginPath(); ctx.ellipse(64, 114, 20, 11, 0, 0, Math.PI * 2); ctx.fill();
+    const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace;
+    this._flameTexs[variant] = t;
+    return t;
+  }
+
+  _fixturePoints(info, kind) {
+    const src = kind === 'backfire' ? (info.exhaust.backfire && info.exhaust.backfire.length ? info.exhaust.backfire : info.exhaust.items) : info.exhaust.items;
+    const pts = [];
+    for (const e of (src || [])) {
+      if (!e.matrix) continue;
+      pts.push(new THREE.Vector3(e.matrix[12], e.matrix[13], e.matrix[14]));
+    }
+    return pts;
+  }
+
+  syncLighting(cfg, lightState) {
+    this.cfgRef = cfg;
+    this.alphaTileCfg = cfg.alphaTile || {};
+    if (!cfg.lights) cfg.lights = {};
+    const lc = cfg.lights || {};
+    this.lightColors = {
+      head: lc.head ? lc.head.color : '#f4f7ff', tail: lc.tail ? lc.tail.color : '#ff2a1a',
+      reverse: lc.reverse ? lc.reverse.color : '#ffffff', interior: lc.interior ? lc.interior.color : '#ffd8a8',
+    };
+    this.lightState = Object.assign({ head: false, tail: false, reverse: false, interior: false, underglow: false }, lightState || {});
+    this.refreshLightMaterials();
+    this._buildLightFixtures(cfg);
+    this._buildUnderglow(cfg);
+  }
+
+  setLightState(st) {
+    this.lightState = Object.assign({ head: false, tail: false, reverse: false, interior: false, underglow: false }, st || {});
+    this.refreshLightMaterials();
+    if (this.cfgRef) { this._buildLightFixtures(this.cfgRef); this._buildUnderglow(this.cfgRef); this._refreshExhaustReady(); }
+  }
+
+  _fixtureWorldPos(e) {
+    return new THREE.Vector3(e.matrix[12], e.matrix[13], e.matrix[14]);
+  }
+
+  _buildLightFixtures(cfg) {
+    const g = this.lightGroup;
+    while (g.children.length) g.remove(g.children[0]);
+    this._glowSprites = [];
+    const info = lightFixtureInfo(cfg);
+    const ls = this.lightState || {};
+    const cols = this.lightColors || {};
+    // Headlights: realistic projected beams (dual cone spot + volumetric shaft that fades near/at the source)
+    if (ls.head && info.head.ready) {
+      let items = info.head.items.filter((e) => /Light_L_01|Light_R_01|FrontLight_[LR]/.test(e.name || ''));
+      if (!items.length) items = info.head.items.slice(0, 2);
+      const hcol = new THREE.Color(cols.head || '#f4f7ff');
+      for (const e of items) {
+        const pos = this._fixtureWorldPos(e);
+        const dir = new THREE.Vector3(1, 0, 0);
+        if (info.head.redundant && cfg.lights && cfg.lights.head) {
+          const ha = normMountAdj(cfg.lights.head, 1500);
+          dir.applyEuler(new THREE.Euler(THREE.MathUtils.degToRad(ha.rx), THREE.MathUtils.degToRad(ha.ry), THREE.MathUtils.degToRad(ha.rz), 'XYZ'));
+        }
+        dir.y -= 0.07; dir.normalize();
+        // main projector beam
+        const sp = new THREE.SpotLight(hcol, 230, 50, 0.45, 0.72, 2);
+        sp.position.copy(pos).addScaledVector(dir, 0.04);
+        const tgt = new THREE.Object3D(); tgt.position.copy(pos).addScaledVector(dir, 12);
+        g.add(tgt); sp.target = tgt; g.add(sp);
+        // wide low-intensity spill for a softer falloff around the beam
+        const spill = new THREE.SpotLight(hcol, 18, 16, 0.98, 1.0, 2);
+        spill.position.copy(pos).addScaledVector(dir, 0.05);
+        const tgt2 = new THREE.Object3D(); tgt2.position.copy(pos).addScaledVector(dir, 6);
+        g.add(tgt2); spill.target = tgt2; g.add(spill);
+        // volumetric shaft: soft fresnel edges, distance & look-along attenuation to avoid glare at the source
+        const beamLen = 7.0, beamRad = beamLen * Math.tan(0.45 * 0.5) * 0.98;
+        if (!this._beamGeo) {
+          const bg = new THREE.ConeGeometry(1, 1, 36, 1, true);
+          bg.translate(0, -0.5, 0);
+          this._beamGeo = bg;
+        }
+        const bMat = new THREE.ShaderMaterial({
+          uniforms: {
+            uColor: { value: hcol.clone() }, uOpacity: { value: 0.18 },
+            uApex: { value: pos.clone() }, uDir: { value: dir.clone() },
+          },
+          vertexShader: [
+            'varying float vT; varying vec3 vWorld; varying vec3 vN;',
+            'void main(){',
+            '  vec3 p = position; vT = clamp(-p.y, 0.0, 1.0);',
+            '  vec4 wp = modelMatrix * vec4(p, 1.0); vWorld = wp.xyz;',
+            '  vN = normalize(mat3(modelMatrix) * normal);',
+            '  gl_Position = projectionMatrix * viewMatrix * wp;',
+            '}',
+          ].join('\n'),
+          fragmentShader: [
+            'uniform vec3 uColor; uniform float uOpacity; uniform vec3 uApex; uniform vec3 uDir;',
+            'varying float vT; varying vec3 vWorld; varying vec3 vN;',
+            'void main(){',
+            '  float t = clamp(vT, 0.0, 1.0);',
+            '  float along = pow(1.0 - t, 1.9) * smoothstep(0.0, 0.08, t);',
+            '  vec3 vd = normalize(cameraPosition - vWorld);',
+            '  float facing = pow(abs(dot(normalize(vN), vd)), 1.7);',
+            '  float distCam = length(cameraPosition - uApex);',
+            '  float nearFade = smoothstep(0.55, 2.4, distCam);',
+            '  vec3 toCam = normalize(cameraPosition - uApex);',
+            '  float alongLook = max(dot(toCam, uDir), 0.0);',
+            '  float glare = 1.0 - 0.95 * smoothstep(0.45, 0.96, alongLook);',
+            '  float streak = 0.86 + 0.14 * sin(vWorld.x * 21.0 + vWorld.z * 15.0 + vWorld.y * 9.0);',
+            '  float a = along * facing * uOpacity * nearFade * glare * streak;',
+            '  gl_FragColor = vec4(uColor * a, a);',
+            '}',
+          ].join('\n'),
+          transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, toneMapped: false,
+        });
+        const beam = new THREE.Mesh(this._beamGeo, bMat);
+        beam.position.copy(pos);
+        beam.scale.set(beamRad, beamLen, beamRad);
+        beam.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), dir);
+        beam.renderOrder = 3;
+        beam.frustumCulled = false;
+        g.add(beam);
+      }
+    }
+    // Taillights + reverse lights: point glow
+    const pointSet = (items, color, intensity, distance, scale, opacity) => {
+      for (const e of items) {
+        const pos = this._fixtureWorldPos(e);
+        const pl = new THREE.PointLight(new THREE.Color(color), intensity, distance, 2);
+        pl.position.copy(pos); g.add(pl);
+        const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: this._glowTexture(), color: new THREE.Color(color), transparent: true, opacity, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false }));
+        sp.position.copy(pos); sp.scale.setScalar(scale); g.add(sp);
+        this._glowSprites.push({ sprite: sp, base: opacity, ref: pos.clone() });
+      }
+    };
+    if (ls.tail && info.tail.ready) {
+      let items = info.tail.items.filter((e) => /RearLight_[LR]|Light_L_01|Light_R_01/.test(e.name || ''));
+      if (!items.length) items = info.tail.items.filter((e) => e.name !== 'TailCenter').slice(0, 2);
+      pointSet(items, cols.tail || '#ff2a1a', 5.5, 4.2, 0.26, 0.58);
+    }
+    if (ls.reverse && info.reverse.ready) {
+      let items = info.reverse.items.filter((e) => /RearLight_[LR]|TailCenter/.test(e.name || ''));
+      if (!items.length) items = info.reverse.items.slice(0, 2);
+      pointSet(items, cols.reverse || '#ffffff', 3.0, 3.4, 0.16, 0.38);
+    }
+  }
+
+  _tickGlowSprites() {
+    const v = this._tmpV || (this._tmpV = new THREE.Vector3());
+    for (const gs of (this._glowSprites || [])) {
+      const sp = gs.sprite;
+      if (!sp || !sp.parent) continue;
+      sp.getWorldPosition(v);
+      const dist = this.camera.position.distanceTo(v);
+      const f = THREE.MathUtils.smoothstep(dist, 0.3, 2.2);
+      sp.material.opacity = gs.base * f;
+    }
+  }
+
+  _buildUnderglow(cfg) {
+    const g = this.underglowGroup;
+    while (g.children.length) g.remove(g.children[0]);
+    g.position.set(0, 0, 0); g.quaternion.identity(); g.scale.set(1, 1, 1);
+    const info = lightFixtureInfo(cfg);
+    const ug = cfg.underglow || {};
+    const ls = this.lightState || {};
+    if (!ls.underglow || !info.underglow.ready) return;
+    const zones = ug.zones || {};
+    if (!Object.values(zones).some(Boolean)) return;
+    const col = new THREE.Color(ug.color || '#19e3ff');
+    const bright = Math.max(0.1, Number(ug.brightness) || 1);
+    const bx = info.bbox || { min: [-2.2, 0, -0.9], max: [2.2, 1.2, 0.9] };
+    const [mn, mx] = [bx.min, bx.max];
+    const cx = (mn[0] + mx[0]) * 0.5, cz = (mn[2] + mx[2]) * 0.5;
+    const halfW = Math.max(0.45, (mx[2] - mn[2]) * 0.5);
+    const zS = Math.max(0.35, halfW * 0.68);
+    const y0 = Math.max(mn[1] + 0.035, 0.028);
+    let pivot = new THREE.Vector3(cx, y0, cz);
+    if (info.underglow.source === 'socket' && info.underglow.items.length) {
+      pivot.set(info.underglow.items[0].matrix[12], info.underglow.items[0].matrix[13], info.underglow.items[0].matrix[14]);
+    }
+    const adj = normT3(ug, 2000);
+    const red = !!ug.redundant;
+    const pos = pivot.clone();
+    if (red) pos.add(new THREE.Vector3(adj.dx, adj.dy, adj.dz).multiplyScalar(0.001));
+    const q = red ? new THREE.Quaternion().setFromEuler(new THREE.Euler(THREE.MathUtils.degToRad(adj.rx), THREE.MathUtils.degToRad(adj.ry), THREE.MathUtils.degToRad(adj.rz), 'XYZ')) : new THREE.Quaternion();
+    const scl = red ? new THREE.Vector3(adj.sx, adj.sy, adj.sz) : new THREE.Vector3(1, 1, 1);
+    g.position.copy(pos); g.quaternion.copy(q); g.scale.copy(scl);
+    // Soft ground glow pools only: never render the light fixture itself as visible geometry.
+    const poolGeo = new THREE.PlaneGeometry(1, 1);
+    const zadjAll = ug.zoneAdj || {};
+    const defs = {
+      front: { c: [mx[0] - 0.10, y0, cz], s: [0.62, halfW * 1.38] },
+      rear: { c: [mn[0] + 0.10, y0, cz], s: [0.62, halfW * 1.38] },
+      left: { c: [cx, y0, cz + zS], s: [(mx[0] - mn[0]) * 0.78, 0.60] },
+      right: { c: [cx, y0, cz - zS], s: [(mx[0] - mn[0]) * 0.78, 0.60] },
+    };
+    for (const zk of UG_ZONES) {
+      if (!zones[zk]) continue;
+      const df = defs[zk];
+      const za = normT3(zadjAll[zk] || {}, 2000);
+      const mat = new THREE.MeshBasicMaterial({ map: this._glowTexture(), color: col, transparent: true, opacity: Math.min(0.64, 0.36 * bright), blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false });
+      const m = new THREE.Mesh(poolGeo, mat);
+      m.rotation.set(-Math.PI / 2, 0, THREE.MathUtils.degToRad(za.ry || 0));
+      const lc = new THREE.Vector3(df.c[0] - pivot.x + za.dx * 0.001, df.c[1] - pivot.y + za.dy * 0.001, df.c[2] - pivot.z + za.dz * 0.001);
+      m.position.copy(lc);
+      // plane local X -> world X, local Y -> world Z after rotation; map per-zone scale
+      m.scale.set(Math.max(0.1, df.s[0] * za.sx), Math.max(0.1, df.s[1] * za.sz), 1);
+      m.renderOrder = 2;
+      g.add(m);
+      const pl = new THREE.PointLight(col, 0.6 * bright, 3.4, 2);
+      pl.position.copy(lc).add(new THREE.Vector3(0, 0.14, 0));
+      g.add(pl);
+    }
+  }
+
+  _refreshExhaustReady() {
+    const info = this.cfgRef ? lightFixtureInfo(this.cfgRef) : null;
+    this._exhaustReady = !!(info && info.exhaust.ready);
+    if (!this._exhaustReady) this.engineOn = false;
+  }
+
+  setEngine(on) {
+    this._refreshExhaustReady();
+    if (on && !this._exhaustReady) return false;
+    this.engineOn = !!on; this.smokeTimer = 0;
+    return true;
+  }
+
+  _exhaustDir(p, info) {
+    const bx = (info && info.bbox) || { min: [-2.2, 0, -0.9], max: [2.2, 1.2, 0.9] };
+    const cz = (bx.min[2] + bx.max[2]) * 0.5, halfW = Math.max(0.4, (bx.max[2] - bx.min[2]) * 0.5);
+    const lat = Math.max(-1, Math.min(1, (p.z - cz) / halfW));
+    return new THREE.Vector3(-1, 0.025, lat * 0.24).normalize();
+  }
+
+  _exhaustPorts(info) {
+    // backfire anchor sockets are the authoritative exhaust positions; idle smoke uses the same list
+    let pts = this._fixturePoints(info, 'backfire');
+    if (!pts.length) pts = this._fixturePoints(info, 'exhaust');
+    return pts.length ? pts : [new THREE.Vector3(0, 0.25, 0)];
+  }
+
+  triggerBackfire() {
+    this._refreshExhaustReady();
+    if (!this._exhaustReady || !this.cfgRef) return false;
+    const info = lightFixtureInfo(this.cfgRef);
+    const pts = this._exhaustPorts(info);
+    const col = new THREE.Color((this.cfgRef.exhaust && this.cfgRef.exhaust.color) || '#ff7a1a');
+    const glow = this._glowTexture(), smoke = this._smokeTexture();
+    for (const p of pts) {
+      const dir = this._exhaustDir(p, info);
+      const base = p.clone().addScaledVector(dir, 0.06);
+      // 1) instantaneous bright flash core (very short, crisp)
+      for (let i = 0; i < 2; i++) {
+        const mat = new THREE.SpriteMaterial({ map: glow, color: new THREE.Color('#fff6da'), transparent: true, opacity: 1, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false });
+        const sp = new THREE.Sprite(mat);
+        sp.position.copy(base);
+        this.particleGroup.add(sp);
+        const life = 0.07 + Math.random() * 0.05;
+        this.particles.push({ sprite: sp, vel: dir.clone().multiplyScalar(1.4 + Math.random() * 1.4), life, maxLife: life, s0: 0.12 + Math.random() * 0.05, s1: 0.42 + Math.random() * 0.12, o0: 1.0, additive: true, ease: 0.5 });
+      }
+      // 2) sharp flame tongues: fast, short-lived, aligned along exhaust direction
+      const nFl = 5;
+      for (let i = 0; i < nFl; i++) {
+        const tex = this._flameTexture(i % 2);
+        const tint = i % 3 === 0 ? new THREE.Color('#fff0c8') : col.clone().offsetHSL((Math.random() - 0.5) * 0.03, 0.05, (Math.random() - 0.5) * 0.1);
+        const mat = new THREE.SpriteMaterial({ map: tex, color: tint, transparent: true, opacity: 1, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false });
+        mat.rotation = Math.PI / 2 + (Math.random() - 0.5) * 0.7;
+        const sp = new THREE.Sprite(mat);
+        const back = 0.04 + Math.random() * 0.22;
+        sp.position.copy(base).addScaledVector(dir, back).add(new THREE.Vector3((Math.random() - 0.5) * 0.035, (Math.random() - 0.5) * 0.03, (Math.random() - 0.5) * 0.04));
+        this.particleGroup.add(sp);
+        const life = 0.11 + Math.random() * 0.11;
+        const spd = 1.6 + Math.random() * 3.2;
+        this.particles.push({ sprite: sp, vel: dir.clone().multiplyScalar(spd).add(new THREE.Vector3((Math.random() - 0.5) * 0.5, 0.15 + Math.random() * 0.35, (Math.random() - 0.5) * 0.5)), life, maxLife: life, s0: 0.055 + Math.random() * 0.03, s1: 0.20 + Math.random() * 0.14, o0: 1.0, additive: true, ease: 0.45 });
+      }
+      // 3) tiny ember sparks
+      for (let i = 0; i < 10; i++) {
+        const mat = new THREE.SpriteMaterial({ map: glow, color: new THREE.Color(Math.random() < 0.5 ? '#ffe9a8' : col.getHex()), transparent: true, opacity: 1, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false });
+        const sp = new THREE.Sprite(mat);
+        sp.position.copy(base).addScaledVector(dir, Math.random() * 0.12);
+        this.particleGroup.add(sp);
+        const life = 0.18 + Math.random() * 0.26;
+        const v = dir.clone().multiplyScalar(3.0 + Math.random() * 4.5);
+        v.x += (Math.random() - 0.5) * 1.6; v.y += (Math.random() - 0.2) * 1.4; v.z += (Math.random() - 0.5) * 1.6;
+        this.particles.push({ sprite: sp, vel: v, life, maxLife: life, s0: 0.024 + Math.random() * 0.018, s1: 0.004, o0: 1.0, additive: true, ease: 0.2, grav: 1.6 });
+      }
+      // 4) a touch of light grey smoke (not black)
+      for (let i = 0; i < 3; i++) {
+        const mat = new THREE.SpriteMaterial({ map: smoke, color: new THREE.Color('#eef1f5'), transparent: true, opacity: 0.12, depthWrite: false });
+        const sp = new THREE.Sprite(mat);
+        sp.position.copy(base).addScaledVector(dir, 0.10 + Math.random() * 0.10);
+        this.particleGroup.add(sp);
+        const life = 0.45 + Math.random() * 0.35;
+        this.particles.push({ sprite: sp, vel: dir.clone().multiplyScalar(0.55 + Math.random() * 0.5).add(new THREE.Vector3(0, 0.25 + Math.random() * 0.2, (Math.random() - 0.5) * 0.25)), life, maxLife: life, s0: 0.07, s1: 0.42 + Math.random() * 0.15, o0: 0.11, additive: false, ease: 0.7 });
+      }
+    }
+    // brief coloured flash light
+    if (!this._flashLight) {
+      this._flashLight = new THREE.PointLight(col, 0, 6, 2);
+      this.particleGroup.add(this._flashLight);
+    }
+    const first = pts[0] || new THREE.Vector3(0, 0.25, 0);
+    const fdir = this._exhaustDir(first, info);
+    this._flashLight.position.copy(first).addScaledVector(fdir, 0.12);
+    this._flashLight.color.copy(col); this._flashLight.intensity = 26;
+    this.backfireFlash = 0.13; this._backfireFlashMax = 0.13;
+    return true;
+  }
+
+  _tickParticles(dt, now) {
+    if (this.backfireFlash > 0) {
+      this.backfireFlash -= dt;
+      const mx = this._backfireFlashMax || 0.13;
+      if (this._flashLight) this._flashLight.intensity = Math.max(0, 26 * Math.max(0, this.backfireFlash) / mx);
+    }
+    // exhaust idle smoke: same anchor points as backfire, light & subtle
+    if (this.engineOn && this._exhaustReady && this.cfgRef) {
+      this.smokeTimer -= dt;
+      if (this.smokeTimer <= 0) {
+        this.smokeTimer = 0.07;
+        const info = lightFixtureInfo(this.cfgRef);
+        const pts = this._exhaustPorts(info);
+        for (const p of pts.slice(0, 4)) {
+          if (Math.random() > 0.55) continue;
+          const dir = this._exhaustDir(p, info);
+          const mat = new THREE.SpriteMaterial({ map: this._smokeTexture(), color: new THREE.Color('#f2f4f7'), transparent: true, opacity: 0.12, depthWrite: false });
+          const sp = new THREE.Sprite(mat);
+          sp.position.copy(p).addScaledVector(dir, 0.07 + Math.random() * 0.06).add(new THREE.Vector3((Math.random() - 0.5) * 0.025, (Math.random() - 0.5) * 0.02, (Math.random() - 0.5) * 0.03));
+          this.particleGroup.add(sp);
+          const life = 1.0 + Math.random() * 0.7;
+          this.particles.push({ sprite: sp, vel: dir.clone().multiplyScalar(0.32 + Math.random() * 0.28).add(new THREE.Vector3(0, 0.16 + Math.random() * 0.16, (Math.random() - 0.5) * 0.16)), life, maxLife: life, s0: 0.055, s1: 0.36 + Math.random() * 0.18, o0: 0.115, additive: false, ease: 0.7 });
+        }
+      }
+    }
+    for (let i = this.particles.length - 1; i >= 0; i--) {
+      const p = this.particles[i];
+      p.life -= dt;
+      if (p.life <= 0) {
+        this.particleGroup.remove(p.sprite);
+        if (p.sprite.material) p.sprite.material.dispose();
+        this.particles.splice(i, 1);
+        continue;
+      }
+      const k = 1 - p.life / p.maxLife;
+      p.sprite.position.addScaledVector(p.vel, dt);
+      if (p.grav) p.vel.y -= p.grav * dt;
+      else p.vel.y += (p.additive ? 0.1 : 0.16) * dt;
+      p.vel.multiplyScalar(1 - 1.45 * dt);
+      const s = p.s0 + (p.s1 - p.s0) * Math.pow(k, p.ease || 0.65);
+      p.sprite.scale.set(s, s, 1);
+      const env = p.additive ? Math.pow(1 - k, 0.55) : Math.sin(Math.PI * Math.min(1, k * 0.85 + 0.1));
+      p.sprite.material.opacity = p.o0 * env;
+    }
+    if (this.particles.length > 220) {
+      const drop = this.particles.splice(0, this.particles.length - 220);
+      for (const p of drop) { this.particleGroup.remove(p.sprite); if (p.sprite.material) p.sprite.material.dispose(); }
+    }
+  }
+
+  _applyWheelSteer() {
+    const rad = THREE.MathUtils.degToRad(this.steerAngle || 0);
+    const rot = new THREE.Matrix4().makeRotationY(rad);
+    for (const wr of this.wheelRigs) {
+      if (!wr.center) continue;
+      const T = new THREE.Matrix4().makeTranslation(wr.center.x, wr.center.y, wr.center.z);
+      const base = wr.baseMatrix ? wr.baseMatrix.clone() : new THREE.Matrix4();
+      const m = new THREE.Matrix4().multiplyMatrices(base, T);
+      if (wr.steerable) m.multiply(rot);
+      wr.group.matrixAutoUpdate = false;
+      wr.group.matrix.copy(m);
+    }
+    this.scene.updateMatrixWorld(true);
+  }
+
+  _applySteeringBone() {
+    const rad = THREE.MathUtils.degToRad(this.steerAngle || 0) * -10;  // steering wheel turns ~10x front wheel angle
+    const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), rad);
+    for (const inst of this.skinnedParts) {
+      for (const bone of inst.bones) {
+        if (bone.name !== 'ANC_SteeringWheel_00') continue;
+        const rest = bone.userData.rest;
+        if (this.anim && this.anim.playing && this.anim.parsed && this.anim.parsed.tracks.has(bone.name)) continue;
+        if ((this.layers || []).some((L) => L.playing && L.parsed && L.parsed.tracks.has(bone.name))) continue;
+        if (Math.abs(this.steerAngle) < 0.01) {
+          bone.quaternion.copy(rest.quat);
+        } else {
+          bone.quaternion.copy(rest.quat).multiply(q);
+        }
+      }
+    }
+  }
+
+  setSteer(angle) {
+    this.steerAngle = Math.max(-45, Math.min(45, Number(angle) || 0));
+    this._applyWheelSteer();
+    this._applySteeringBone();
+    this.scene.updateMatrixWorld(true);
+  }
+
+  _applySteering() {
+    this._applyWheelSteer();
+    this._applySteeringBone();
+  }
+
 
   refreshGlassColors(colors) {
     this.glassColors = normGlassColors({ glassColors: colors });
@@ -648,8 +1972,17 @@ class Viewer {
   _clearCar() {
     while (this.carGroup.children.length) this.carGroup.remove(this.carGroup.children[0]);
     while (this.rigRoot.children.length) this.rigRoot.remove(this.rigRoot.children[0]);
+    for (const g of [this.lightGroup, this.underglowGroup, this.particleGroup, this.fxGroup]) {
+      if (!g) continue;
+      while (g.children.length) g.remove(g.children[0]);
+      this.carGroup.add(g);
+    }
+    for (const p of this.particles) { if (p.sprite && p.sprite.material) p.sprite.material.dispose(); }
+    this.particles = [];
+    this._flashLight = null; this.backfireFlash = 0; this.engineOn = false;
     this.skinnedParts = [];
     this.wheelRigs = [];
+    this.doorStates = { L: null, R: null };
     this.carGroup.position.set(0, 0, 0);
     this.rigRoot.position.set(0, 0, 0);
     this.carGroup.quaternion.identity();
@@ -660,6 +1993,12 @@ class Viewer {
     this.manifest = m;
     this.partCache.clear();
     this.matCache.clear();
+    this.paintMats.clear();
+    this.paintCfg = (m.defaultConfig && m.defaultConfig.paints) || null;
+    this.alphaTileCfg = (m.defaultConfig && m.defaultConfig.alphaTile) || {};
+    this.cfgRef = m.defaultConfig || null;
+    this.lightState = { head: false, tail: false, reverse: false, interior: false, underglow: false };
+    this.lightColors = { head: '#f4f7ff', tail: '#ff2a1a', reverse: '#ffffff', interior: '#ffd8a8' };
     this.paintMat.color.set(m.defaultConfig.paint || '#ff5b1f');
     const ps = Object.values(m.materials || {}).find((x) => x.kind === 'paint');
     if (ps) {
@@ -674,13 +2013,30 @@ class Viewer {
 
   setPaint(hex) {
     this.paintMat.color.set(hex);
-    this.accentRing.color.set(hex);
+    if (this.paintCfg) {
+      const first = Object.keys(this.paintCfg)[0];
+      if (first) this.paintCfg[first].color = hex;
+    }
+    this.refreshPaintMaterials();
+    if (this.accentRing) this.accentRing.color.set((typeof S !== 'undefined' && S.theme) ? S.theme.accent : hex);
   }
 
   async rebuild(manifest, cfg, opts = {}) {
     const token = ++this.rebuildSeq;
     this.manifest = manifest;
     if (!manifest) return null;
+    this.cfgRef = cfg;
+    this.paintCfg = cfg.paints || null;
+    this.alphaTileCfg = cfg.alphaTile || {};
+    this.lightState = Object.assign({ head: false, tail: false, reverse: false, interior: false, underglow: false },
+      (typeof S !== 'undefined' && S.scene && S.scene.lights) ? S.scene.lights : (this.lightState || {}));
+    if (cfg.lights) {
+      this.lightColors = {
+        head: cfg.lights.head ? cfg.lights.head.color : '#f4f7ff', tail: cfg.lights.tail ? cfg.lights.tail.color : '#ff2a1a',
+        reverse: cfg.lights.reverse ? cfg.lights.reverse.color : '#ffffff', interior: cfg.lights.interior ? cfg.lights.interior.color : '#ffd8a8',
+      };
+    }
+    this.matCache.clear();
     const glassColors = this.glassColors = normGlassColors(cfg);
     const spInfo = spoilerMountInfo(cfg);
     const plInfo = plateMountsInfo(cfg);
@@ -786,7 +2142,8 @@ class Viewer {
         cornerGroup.matrixAutoUpdate = false;
         this.carGroup.add(cornerGroup);
         const boneName = 'D_Rim_' + (corner[1] === 'L' ? 'L' : 'R') + '_' + (corner[0] === 'F' ? '01' : '02');
-        this.wheelRigs.push({ group: cornerGroup, boneName });
+        const pivot = new THREE.Vector3(c.center[0], c.center[1], c.center[2]);
+        this.wheelRigs.push({ group: cornerGroup, boneName, center: pivot, steerable: corner[0] === 'F', baseMatrix: new THREE.Matrix4() });
         for (const comp of order) {
           const info = c[comp];
           if (!info || !info.path) continue;
@@ -794,14 +2151,14 @@ class Viewer {
           if (!part) continue;
           ids.add(info.path);
           const cc = (comp === 'brake' || comp === 'disk') ? (c.brakeCenter || c.center) : c.center;
-          const center = new THREE.Vector3(cc[0], cc[1], cc[2]);
-          let M, geoOverride = null, entryMatrix = null;
+          // components are stored relative to the corner pivot so steering rotates around the wheel centre
+          const local = new THREE.Vector3(cc[0] - pivot.x, cc[1] - pivot.y, cc[2] - pivot.z);
+          let M;
           if (comp === 'tyre') {
-            // tyre geometry already carries target rim/outer radius and width
-            M = new THREE.Matrix4().makeTranslation(center.x, center.y, center.z);
+            M = new THREE.Matrix4().makeTranslation(local.x, local.y, local.z);
           } else {
             const sc = new THREE.Vector3(info.scale[0], info.scale[1], info.scale[2]);
-            M = new THREE.Matrix4().compose(center, new THREE.Quaternion(), sc);
+            M = new THREE.Matrix4().compose(local, new THREE.Quaternion(), sc);
           }
           for (const e of part.entries) {
             let useEntry = e;
@@ -814,6 +2171,7 @@ class Viewer {
           }
         }
       }
+      this._applyWheelSteer();
     }
     this.scene.updateMatrixWorld(true);
     // Natural placement: wheels keep their stock hub bone positions (+ suspension offsets), and
@@ -836,8 +2194,13 @@ class Viewer {
     this.scene.updateMatrixWorld(true);
     const box = new THREE.Box3().setFromObject(this.carGroup);
     this.anim.active = !!this.anim.anim;
-    if (this.anim.anim) this.applyAnimationFrame(this.anim.time * this.anim.fps);
-    else this.resetPose();
+    if (this.anim.anim && this.anim.parsed) this.applyAnimationFrame(this.anim.time * this.anim.fps);
+    else { this.doorStates = { L: null, R: null }; this.resetPose(); }
+    // lighting fixtures, emissive maps, underglow, exhaust readiness & steering
+    this.sceneState = (typeof S !== 'undefined' && S.scene) ? S.scene : this.sceneState;
+    this.syncLighting(cfg, this.sceneState ? this.sceneState.lights : this.lightState);
+    this.steerAngle = 0;
+    this.setSteer(cfg.steer ? cfg.steer.angle : 0);
     if (opts.frame && !box.isEmpty()) this.frameBox(box);
     return { tris, meshes, parts: ids.size, box, wheelPlan: wp };
   }
@@ -879,7 +2242,8 @@ class Viewer {
 
   /* ------------------------- animation preview ------------------------- */
   async prepareAnimations(manifest) {
-    this.anim = { anim: null, parsed: null, frames: 0, fps: 30, time: 0, playing: false, speed: 1, loop: true, duration: 0, lastTick: 0 };
+    this.anim = { anim: null, parsed: null, frames: 0, fps: 30, time: 0, playing: false, speed: 1, loop: false, direction: 1, sideFilter: null, duration: 0, lastTick: 0 };
+    this.doorStates = { L: null, R: null };
     this.rootRig = null;
     this._animToken = (this._animToken || 0) + 1;
     const root = manifest && manifest.skeleton && manifest.skeleton.rootGltf;
@@ -977,18 +2341,28 @@ class Viewer {
     const rotPerm = Array.isArray(anim.rotPerm) && anim.rotPerm.length === 3 ? anim.rotPerm : [0, 2, 1];
     const rotSigns = Array.isArray(anim.rotSigns) && anim.rotSigns.length === 3 ? anim.rotSigns : (flip ? [1, 1, 1] : [-1, -1, -1]);
     const absSet = new Set(anim.absoluteBones || []);
+    // per-side door axis fixes: bones of the L / R door use their own perm/signs when configured
+    const sideFixes = (anim.sideFixes && typeof anim.sideFixes === 'object') ? anim.sideFixes : {};
+    const boneSide = {};
+    for (const sk of ['L', 'R']) {
+      if (!sideFixes[sk]) continue;
+      for (const bn of ((anim.doorSides || {})[sk] || [])) boneSide[bn] = sk;
+    }
     if (nb && frames > 1) {
       for (let bi = 0; bi < nb; bi++) {
         let moved = false;
         const q = new Float32Array(frames * 4), t = new Float32Array(frames * 3);
         const bn = bones[bi] || '';
         const abs = absSet.has(bn);
+        const sf = boneSide[bn] ? sideFixes[boneSide[bn]] : null;
+        const trPerm = (sf && Array.isArray(sf.perm) && sf.perm.length === 3) ? sf.perm : rotPerm;
+        const trSigns = (sf && Array.isArray(sf.signs) && sf.signs.length === 3) ? sf.signs : rotSigns;
         for (let fi = 0; fi < frames; fi++) {
           const off = keysOff + (fi * nb + bi) * 32;
           if (off + 32 > buf.byteLength) break;
           const pos = [dv.getFloat32(off, true), dv.getFloat32(off + 4, true), dv.getFloat32(off + 8, true)];
           const quat = [dv.getFloat32(off + 12, true), dv.getFloat32(off + 16, true), dv.getFloat32(off + 20, true), dv.getFloat32(off + 24, true)];
-          const d = this._ueDelta(pos, quat, rotPerm, rotSigns);
+          const d = this._ueDelta(pos, quat, trPerm, trSigns);
           q[fi * 4] = d.q.x; q[fi * 4 + 1] = d.q.y; q[fi * 4 + 2] = d.q.z; q[fi * 4 + 3] = d.q.w;
           t[fi * 3] = d.t.x; t[fi * 3 + 1] = d.t.y; t[fi * 3 + 2] = d.t.z;
           if (!moved && (Math.abs(pos[0]) + Math.abs(pos[1]) + Math.abs(pos[2]) > 0.05 || Math.abs(quat[3] + 1) > 0.002 || Math.abs(quat[0]) + Math.abs(quat[1]) + Math.abs(quat[2]) > 0.002)) moved = true;
@@ -1005,19 +2379,28 @@ class Viewer {
     const a = this.anim;
     return {
       has: !!(a && a.anim), label: a && a.anim ? a.anim.label : '', time: a ? a.time : 0, duration: a ? a.duration : 0,
-      playing: !!(a && a.playing), speed: a ? a.speed : 1, loop: a ? !!(a && a.loop) : true,
+      playing: !!(a && a.playing), speed: a ? a.speed : 1, loop: a ? !!(a && a.loop) : false,
       frames: a ? a.frames : 0, fps: a ? a.fps : 30, group: a && a.anim ? a.anim.group : 'car',
+      direction: a ? (a.direction || 1) : 1,
     };
   }
 
-  async playAnimation(anim, autoplay = true) {
+  async playAnimation(anim, autoplay = true, opts = {}) {
     const token = (this._animToken = (this._animToken || 0) + 1);
     let parsed;
     try { parsed = await this._loadParsedAnim(anim); } catch (e) { console.error(e); toast('动画读取失败：' + e.message, 'err'); return false; }
     if (token !== this._animToken) return false;
     const dur = Math.max(0.1, parsed.duration);
-    this.anim = { anim, parsed, frames: parsed.frames, fps: parsed.fps, time: 0, playing: !!autoplay, speed: this.anim ? this.anim.speed || 1 : 1, loop: true, duration: dur, lastTick: performance.now() };
-    this.applyAnimationFrame(0);
+    const reverse = !!opts.reverse;
+    this.doorStates = { L: null, R: null };
+    this._seqToken = (this._seqToken || 0) + 1;
+    for (const L of (this.layers || [])) { const r = L._resolve; L._resolve = null; if (r) r(L); }
+    this.layers = [];
+    if (this.onSlotsChange) this.onSlotsChange();
+    this.anim = { anim, parsed, frames: parsed.frames, fps: parsed.fps, time: reverse ? dur : 0, playing: !!autoplay,
+      speed: opts.speed || (this.anim ? this.anim.speed || 1 : 1), loop: opts.loop === true, direction: reverse ? -1 : 1,
+      sideFilter: opts.side || null, duration: dur, lastTick: performance.now() };
+    this.applyAnimationFrame(this.anim.time * this.anim.fps);
     if (this.onAnimFrame) this.onAnimFrame(this.animInfo());
     return true;
   }
@@ -1034,21 +2417,124 @@ class Viewer {
     let parsed;
     try { parsed = await this._loadParsedAnim(anim); } catch (e) { console.error(e); return; }
     this.anim = { anim, parsed, frames: parsed.frames, fps: parsed.fps, time: Math.min(t, parsed.duration), playing,
-      speed: this.anim.speed || 1, loop: this.anim.loop !== false, duration: parsed.duration, lastTick: performance.now() };
+      speed: this.anim.speed || 1, loop: !!this.anim.loop, direction: this.anim.direction || 1,
+      sideFilter: this.anim.sideFilter || null, duration: parsed.duration, lastTick: performance.now() };
     this.applyAnimationFrame(this.anim.time * this.anim.fps);
+    // refresh door poses if a side fix changed while a door was held
+    if (this.doorStates && (this.doorStates.L || this.doorStates.R)) {
+      for (const sk of ['L', 'R']) {
+        const st = this.doorStates[sk];
+        if (st) { const fresh = ((this.manifest && this.manifest.animations) || []).find((a) => a.id === st.anim.id); if (fresh) st.anim = fresh; st.parsed = this.animCache.get(st.anim.id) || await this._loadParsedAnim(st.anim); }
+      }
+      this.applyDoorPose();
+    }
+    for (const L of (this.layers || [])) {
+      if (L.anim && L.anim.id === animId) {
+        const fresh2 = ((this.manifest && this.manifest.animations) || []).find((a) => a.id === animId) || L.anim;
+        try { L.anim = fresh2; L.parsed = await this._loadParsedAnim(fresh2); } catch (e) { console.error(e); }
+      }
+    }
+    if (this.layers && this.layers.length) this._composePose();
     if (this.onAnimFrame) this.onAnimFrame(this.animInfo());
   }
 
   stopAnimation() {
     this._animToken = (this._animToken || 0) + 1;
-    this.anim = { anim: null, parsed: null, frames: 0, fps: 30, time: 0, playing: false, speed: 1, loop: true, duration: 0, lastTick: 0 };
+    this._seqToken = (this._seqToken || 0) + 1;
+    for (const L of (this.layers || [])) { const r = L._resolve; L._resolve = null; if (r) r(L); }
+    this.layers = [];
+    this.anim = { anim: null, parsed: null, frames: 0, fps: 30, time: 0, playing: false, speed: 1, loop: false, direction: 1, sideFilter: null, duration: 0, lastTick: 0 };
+    this.doorStates = { L: null, R: null };
+    if (typeof S !== 'undefined') S.doors = { L: false, R: false };
     this.resetPose();
     if (this.onAnimFrame) this.onAnimFrame(this.animInfo());
+    if (this.onSlotsChange) this.onSlotsChange();
   }
+
+  _stopPrimaryOnly() {
+    this._animToken = (this._animToken || 0) + 1;
+    this.anim = { anim: null, parsed: null, frames: 0, fps: 30, time: 0, playing: false, speed: 1, loop: false, direction: 1, sideFilter: null, duration: 0, lastTick: 0 };
+  }
+
+  async playLayer(anim, opts = {}) {
+    if (!anim) return null;
+    let parsed;
+    try { parsed = await this._loadParsedAnim(anim); } catch (e) { console.error(e); toast('动画读取失败：' + e.message, 'err'); return null; }
+    const dur = Math.max(0.1, parsed.duration);
+    const reverse = !!opts.reverse;
+    if (opts.stopPrimary !== false) this._stopPrimaryOnly();
+    if (opts.clearOthers) {
+      for (const L of this.layers) { const r = L._resolve; L._resolve = null; if (r) r(L); }
+      this.layers = [];
+    }
+    const key = opts.key || ('layer' + (++this._layerSeq));
+    const layer = {
+      key, anim, parsed, frames: parsed.frames, fps: parsed.fps, duration: dur,
+      time: reverse ? dur : 0, playing: opts.autoplay !== false, speed: opts.speed || 1,
+      loop: !!opts.loop, direction: reverse ? -1 : 1, sideFilter: opts.side || null, _resolve: null,
+    };
+    this.layers = this.layers.filter((L) => L.key !== key);
+    this.layers.push(layer);
+    this._composePose();
+    if (this.onSlotsChange) this.onSlotsChange();
+    return layer;
+  }
+
+  stopLayer(key) {
+    const L = this.layers.find((x) => x.key === key);
+    if (!L) return;
+    const r = L._resolve; L._resolve = null; if (r) r(L);
+    this.layers = this.layers.filter((x) => x !== L);
+    this._composePose();
+    if (this.onSlotsChange) this.onSlotsChange();
+  }
+
+  clearLayers() {
+    this._seqToken = (this._seqToken || 0) + 1;
+    for (const L of this.layers) { const r = L._resolve; L._resolve = null; if (r) r(L); }
+    const had = this.layers.length > 0;
+    this.layers = [];
+    if (had) this._composePose();
+    if (this.onSlotsChange) this.onSlotsChange();
+  }
+
+  stopSequence() {
+    this._seqToken = (this._seqToken || 0) + 1;
+    for (const L of this.layers) { const r = L._resolve; L._resolve = null; if (r) r(L); }
+    this.layers = [];
+    this._composePose();
+    if (this.onSlotsChange) this.onSlotsChange();
+  }
+
+  async playSlotSequence(steps) {
+    const token = (this._seqToken = (this._seqToken || 0) + 1);
+    this._stopPrimaryOnly();
+    for (const L of this.layers) { const r = L._resolve; L._resolve = null; if (r) r(L); }
+    this.layers = [];
+    this._composePose();
+    if (this.onSlotsChange) this.onSlotsChange();
+    for (const st of steps) {
+      if (token !== this._seqToken) return false;
+      const layer = await this.playLayer(st.anim, { key: 'seq', reverse: !!st.reverse, loop: false, speed: st.speed || 1, stopPrimary: false });
+      if (!layer) continue;
+      if (token !== this._seqToken) return false;
+      await new Promise((res) => { layer._resolve = res; if (!layer.playing) res(layer); });
+      if (token !== this._seqToken) return false;
+      this.layers = this.layers.filter((L) => L !== layer);
+      this._composePose();
+    }
+    if (token === this._seqToken) { this.layers = []; this._composePose(); if (this.onSlotsChange) this.onSlotsChange(); }
+    return true;
+  }
+  layerPlaying(key) { return !!(this.layers || []).find((L) => L.key === key && L.playing); }
 
   toggleAnimation() {
     if (!this.anim || !this.anim.anim || !this.anim.parsed) return;
-    if (!this.anim.playing && this.anim.time >= this.anim.duration - 0.01) this.anim.time = 0;
+    const dir = this.anim.direction || 1;
+    if (!this.anim.playing) {
+      if (dir > 0 && this.anim.time >= this.anim.duration - 0.01) this.anim.time = 0;
+      if (dir < 0 && this.anim.time <= 0.01) this.anim.time = this.anim.duration;
+    }
     this.anim.playing = !this.anim.playing;
     this.anim.lastTick = performance.now();
     if (this.onAnimFrame) this.onAnimFrame(this.animInfo());
@@ -1070,7 +2556,142 @@ class Viewer {
         bone.position.copy(rest.pos); bone.quaternion.copy(rest.quat); bone.scale.copy(rest.scale);
       }
     }
-    for (const wr of this.wheelRigs) wr.group.matrix.identity();
+    for (const wr of this.wheelRigs) wr.baseMatrix = new THREE.Matrix4();
+    this._applySteering();
+  }
+
+  /* ------------------------- door open / close ------------------------- */
+  async playDoor(anim, side, open, speed = 1.0) {
+    if (!anim || !side) return false;
+    let parsed;
+    try { parsed = await this._loadParsedAnim(anim); } catch (e) { console.error(e); toast('车门动画读取失败：' + e.message, 'err'); return false; }
+    const bones = new Set(((anim.doorSides || {})[side]) || []);
+    if (!bones.size) return false;
+    // door actions take over from generic playback (keeps other side's pose and extra animation layers intact)
+    this._stopPrimaryOnly();
+    const dur = Math.max(0.1, parsed.duration);
+    const existing = this.doorStates[side];
+    const cur = existing && existing.anim.id === anim.id && existing.parsed.classKey === undefined ? existing : null;
+    const startT = cur ? existing.t : (open ? 0 : dur);
+    this.doorStates[side] = { anim, parsed, side, t: startT, target: open ? dur : 0, dur, playing: true, speed: Math.max(0.2, speed || 1), bones };
+    this.applyDoorPose();
+    return true;
+  }
+
+  _tickDoors(dt, now) {
+    let any = false, active = false;
+    for (const sk of ['L', 'R']) {
+      const st = this.doorStates && this.doorStates[sk];
+      if (!st) continue;
+      any = true;
+      if (st.playing) {
+        active = true;
+        const step = dt * (st.dur / 1.15) * (st.speed || 1);
+        if (st.target >= st.t) st.t = Math.min(st.target, st.t + step);
+        else st.t = Math.max(st.target, st.t - step);
+        if (Math.abs(st.t - st.target) < 1e-4) { st.t = st.target; st.playing = false; }
+        if (typeof S !== 'undefined' && S.doors) S.doors[sk] = st.target > 0 ? st.t > 0.001 : st.t > st.dur * 0.5;
+      }
+    }
+    if (any && active) this.applyDoorPose();
+    if (any && typeof S !== 'undefined' && S.updateDoorButtons) S.updateDoorButtons();
+  }
+
+  _resetBones() {
+    for (const inst of this.skinnedParts) {
+      for (const bone of inst.bones) {
+        const rest = bone.userData.rest;
+        bone.position.copy(rest.pos); bone.quaternion.copy(rest.quat); bone.scale.copy(rest.scale);
+      }
+    }
+    for (const wr of this.wheelRigs) wr.baseMatrix = new THREE.Matrix4();
+  }
+
+  _applyDoorsPoseOnly() {
+    for (const sk of ['L', 'R']) {
+      const st = this.doorStates && this.doorStates[sk];
+      if (!st || !st.parsed) continue;
+      const parsed = st.parsed;
+      const frames = parsed.frames;
+      const frame = Math.max(0, Math.min(frames - 1, st.t * parsed.fps));
+      const f0 = Math.floor(frame), f1 = Math.min(frames - 1, f0 + 1), k = frame - f0;
+      const samples = new Map();
+      for (const bn of st.bones) {
+        const tr = parsed.tracks.get(bn);
+        if (tr) samples.set(bn, this._sampleTrack(tr, f0, f1, k));
+      }
+      for (const inst of this.skinnedParts) {
+        for (const bone of inst.bones) {
+          const d = samples.get(bone.name);
+          if (!d) continue;
+          const rest = bone.userData.rest;
+          if (d.abs) { bone.position.copy(d.t); bone.quaternion.copy(d.q); bone.scale.copy(rest.scale); }
+          else { bone.position.copy(rest.pos).add(d.t); bone.quaternion.copy(d.q).multiply(rest.quat); bone.scale.copy(rest.scale); }
+        }
+      }
+    }
+  }
+
+  applyDoorPose() {
+    this._composePose();
+  }
+
+  _applyTrackPose(parsed, time, sideFilter, opt = {}) {
+    if (!parsed) return;
+    const frames = parsed.frames;
+    const frame = Math.max(0, Math.min(frames - 1, time * parsed.fps));
+    const f0 = Math.floor(frame), f1 = Math.min(frames - 1, f0 + 1), k = frame - f0;
+    const samples = new Map();
+    for (const [name, tr] of parsed.tracks) samples.set(name, this._sampleTrack(tr, f0, f1, k));
+    const sideAllowed = (sideFilter && opt.anim && opt.anim.doorSides) ? new Set((opt.anim.doorSides[sideFilter] || [])) : null;
+    for (const inst of this.skinnedParts) {
+      for (const bone of inst.bones) {
+        const rest = bone.userData.rest;
+        const d = (sideAllowed && !sideAllowed.has(bone.name)) ? null : samples.get(bone.name);
+        if (!d) continue;
+        if (d.abs) {
+          bone.position.copy(d.t); bone.quaternion.copy(d.q); bone.scale.copy(rest.scale);
+        } else {
+          bone.position.copy(rest.pos).add(d.t);
+          bone.quaternion.copy(d.q).multiply(rest.quat);
+          bone.scale.copy(rest.scale);
+        }
+      }
+    }
+    if (this.rootRig && this.wheelRigs.length) {
+      const entries = this.rootRig.entries;
+      const worlds = new Array(entries.length);
+      for (let i = 0; i < entries.length; i++) {
+        const e = entries[i];
+        let local = e.local;
+        const d = e.name ? samples.get(e.name) : null;
+        if (d) {
+          const dm = new THREE.Matrix4().compose(d.t, d.q, new THREE.Vector3(1, 1, 1));
+          local = d.abs ? dm : dm.multiply(e.local.clone());
+        }
+        worlds[i] = e.parentPos >= 0 ? new THREE.Matrix4().multiplyMatrices(worlds[e.parentPos], local) : local.clone();
+      }
+      for (const wr of this.wheelRigs) {
+        const info = this.rootRig.byName.get(wr.boneName);
+        const base = new THREE.Matrix4();
+        if (info) base.multiplyMatrices(worlds[info.orderPos != null ? info.orderPos : info.idx], info.restInv);
+        wr.baseMatrix = base;
+      }
+    }
+  }
+
+  _composePose(primaryFrameOverride) {
+    this._resetBones();
+    if (this.anim && this.anim.parsed) {
+      const fr = primaryFrameOverride != null ? primaryFrameOverride : this.anim.time * this.anim.fps;
+      this._applyTrackPose(this.anim.parsed, fr / Math.max(1, this.anim.fps), this.anim.sideFilter || null, { anim: this.anim.anim });
+    }
+    for (const L of (this.layers || [])) {
+      if (L && L.parsed) this._applyTrackPose(L.parsed, L.time, L.sideFilter || null, { anim: L.anim });
+    }
+    this._applyDoorsPoseOnly();
+    this._applySteering();
+    this.scene.updateMatrixWorld(true);
   }
 
   _sampleTrack(tr, f0, f1, k) {
@@ -1090,51 +2711,218 @@ class Viewer {
   }
 
   applyAnimationFrame(frameFloat) {
-    const parsed = this.anim && this.anim.parsed;
-    if (!parsed) { this.resetPose(); return; }
-    const frames = parsed.frames;
-    const frame = Math.max(0, Math.min(frames - 1, frameFloat));
-    const f0 = Math.floor(frame), f1 = Math.min(frames - 1, f0 + 1), k = frame - f0;
-    const samples = new Map();
-    for (const [name, tr] of parsed.tracks) samples.set(name, this._sampleTrack(tr, f0, f1, k));
-    // 1) deform every part with its own local skeleton (matching bone names)
-    for (const inst of this.skinnedParts) {
-      for (const bone of inst.bones) {
-        const rest = bone.userData.rest;
-        const d = samples.get(bone.name);
-        if (!d) {
-          bone.position.copy(rest.pos); bone.quaternion.copy(rest.quat); bone.scale.copy(rest.scale);
-        } else if (d.abs) {
-          bone.position.copy(d.t);
-          bone.quaternion.copy(d.q);
-          bone.scale.copy(rest.scale);
-        } else {
-          // local delta expressed in the parent's axes: T = restT + dt, R = dq * restQ
-          bone.position.copy(rest.pos).add(d.t);
-          bone.quaternion.copy(d.q).multiply(rest.quat);
-          bone.scale.copy(rest.scale);
-        }
+    if (!this.anim || !this.anim.parsed) { this._composePose(); return; }
+    this._composePose(frameFloat);
+  }
+
+  /* ------------------------- photo mode ------------------------- */
+  _bindPhotoEvents() {
+    const cv = this.canvas;
+    cv.addEventListener('contextmenu', (e) => e.preventDefault());
+    cv.addEventListener('pointerdown', (e) => {
+      if (!this.photo.active) return;
+      try { cv.setPointerCapture(e.pointerId); } catch (err) {}
+      this.photo.drag = { button: e.button, x: e.clientX, y: e.clientY };
+    });
+    cv.addEventListener('pointermove', (e) => {
+      const d = this.photo.drag;
+      if (!this.photo.active || !d) return;
+      const dx = e.clientX - d.x, dy = e.clientY - d.y;
+      d.x = e.clientX; d.y = e.clientY;
+      if (Math.abs(dx) + Math.abs(dy) > 1.5) d.moved = true;
+      if (d.moved && d.button === 0) {
+        // left drag: rotate the scene around the current target
+        const off = this.camera.position.clone().sub(this.controls.target);
+        const sph = new THREE.Spherical().setFromVector3(off);
+        sph.theta -= dx * 0.006;
+        sph.phi = Math.max(0.05, Math.min(Math.PI * 0.495, sph.phi - dy * 0.006));
+        off.setFromSpherical(sph);
+        this.camera.position.copy(this.controls.target).add(off);
+        this.camera.lookAt(this.controls.target);
+      } else if (d.moved && d.button === 2) {
+        // right drag: rotate the camera in place (look around)
+        const eul = new THREE.Euler().setFromQuaternion(this.camera.quaternion, 'YXZ');
+        eul.y -= dx * 0.005;
+        eul.x = Math.max(-1.45, Math.min(1.45, eul.x - dy * 0.005));
+        this.camera.quaternion.setFromEuler(eul);
+        const dist = Math.max(1.5, this.camera.position.distanceTo(this.controls.target));
+        const fwd = new THREE.Vector3(); this.camera.getWorldDirection(fwd);
+        this.controls.target.copy(this.camera.position).addScaledVector(fwd, dist);
       }
+    });
+    const end = (e) => {
+      const d = this.photo.drag;
+      if (d && e.button === d.button) {
+        if (this.photo.active && d.button === 0 && !d.moved && e.type === 'pointerup') this._photoFocusAt(e.clientX, e.clientY);
+        this.photo.drag = null;
+      }
+    };
+    cv.addEventListener('pointerup', end); cv.addEventListener('pointercancel', end);
+    cv.addEventListener('wheel', (e) => {
+      if (!this.photo.active) return;
+      e.preventDefault();
+      this.photo.fov = Math.max(12, Math.min(100, this.photo.fov + Math.sign(e.deltaY) * 2.5));
+      this.camera.fov = this.photo.fov; this.camera.updateProjectionMatrix();
+      if (typeof S !== 'undefined' && S.photo) { S.photo.fov = this.photo.fov; if (S.syncPhotoUI) S.syncPhotoUI(); }
+    }, { passive: false });
+    window.addEventListener('keydown', (e) => {
+      if (!this.photo.active) return;
+      if (['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'ShiftLeft', 'ShiftRight'].includes(e.code)) { this.photo.keys[e.code] = true; e.preventDefault(); }
+    });
+    window.addEventListener('keyup', (e) => { this.photo.keys[e.code] = false; });
+    window.addEventListener('blur', () => { this.photo.keys = {}; this.photo.drag = null; });
+  }
+
+  _photoFocusAt(clientX, clientY) {
+    if (typeof S === 'undefined' || !S.photo) return;
+    const rect = this.canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const ndc = new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -(((clientY - rect.top) / rect.height) * 2 - 1));
+    const rc = new THREE.Raycaster();
+    this.scene.updateMatrixWorld(true);
+    this.camera.updateMatrixWorld(true);
+    rc.setFromCamera(ndc, this.camera);
+    const hits = rc.intersectObject(this.carGroup, true).filter((h) => h.object.isMesh && h.object.visible && !(h.object.material && h.object.material.transparent));
+    let dist = null;
+    if (hits.length) dist = hits[0].distance;
+    else {
+      // fall back to the distance to the orbit target plane
+      const fwd = new THREE.Vector3(); this.camera.getWorldDirection(fwd);
+      const toT = this.controls.target.clone().sub(this.camera.position);
+      dist = Math.max(0.5, toT.dot(fwd));
     }
-    // 2) rigidly move wheel corner groups by the root skeleton's wheel bone deltas (common animations)
-    if (this.rootRig && this.wheelRigs.length) {
-      const entries = this.rootRig.entries;
-      const worlds = new Array(entries.length);
-      for (let i = 0; i < entries.length; i++) {
-        const e = entries[i];
-        let local = e.local;
-        const d = e.name ? samples.get(e.name) : null;
-        if (d) {
-          const dm = new THREE.Matrix4().compose(d.t, d.q, new THREE.Vector3(1, 1, 1));
-          local = d.abs ? dm : dm.multiply(e.local.clone());
-        }
-        worlds[i] = e.parentPos >= 0 ? new THREE.Matrix4().multiplyMatrices(worlds[e.parentPos], local) : local.clone();
-      }
-      for (const wr of this.wheelRigs) {
-        const info = this.rootRig.byName.get(wr.boneName);
-        if (info) wr.group.matrix.multiplyMatrices(worlds[info.orderPos != null ? info.orderPos : info.idx], info.restInv);
-      }
+    dist = Math.max(0.4, Math.min(60, dist));
+    S.photo.focus = Math.round(dist * 100) / 100;
+    this.photo.focus = S.photo.focus;
+    if (typeof savePhotoState === 'function') savePhotoState();
+    if (typeof syncPhotoUI === 'function') syncPhotoUI();
+    if (typeof toast === 'function') toast(`已对焦：${dist.toFixed(2)} m`, 'ok');
+  }
+
+  _controlPhotoCamera(dt) {
+    const k = this.photo.keys || {};
+    if (!k.KeyW && !k.KeyS && !k.KeyA && !k.KeyD && !k.KeyQ && !k.KeyE) return;
+    const speed = ((k.ShiftLeft || k.ShiftRight) ? 6.5 : 3.0) * dt;
+    const fwd = new THREE.Vector3(); this.camera.getWorldDirection(fwd);
+    fwd.y = 0; if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, -1); fwd.normalize();
+    const right = new THREE.Vector3().crossVectors(fwd, new THREE.Vector3(0, 1, 0)).normalize();
+    const move = new THREE.Vector3();
+    if (k.KeyW) move.addScaledVector(fwd, speed);
+    if (k.KeyS) move.addScaledVector(fwd, -speed);
+    if (k.KeyD) move.addScaledVector(right, speed);
+    if (k.KeyA) move.addScaledVector(right, -speed);
+    if (k.KeyE) move.y += speed;
+    if (k.KeyQ) move.y -= speed;
+    this.camera.position.add(move);
+    this.controls.target.add(move);
+  }
+
+  _tickPhoto(dt) {}
+
+  enterPhoto() {
+    this.photo.active = true;
+    this.photo.keys = {}; this.photo.drag = null;
+    this.photo.focus = (typeof S !== 'undefined' && S.photo && S.photo.focus) ? S.photo.focus : 6;
+    this.photo.prevFov = this.camera.fov;
+    this.photo.fov = (typeof S !== 'undefined' && S.photo && S.photo.fov) ? S.photo.fov : this.camera.fov;
+    this.camera.fov = this.photo.fov; this.camera.updateProjectionMatrix();
+    this.controls.enabled = false;
+    this.controls.autoRotate = false;
+    document.body.classList.add('photo-mode');
+    const pn = $('#photoPanel'), vg = $('#photoVignette'), ht = $('#photoHint');
+    if (pn) pn.hidden = false; if (vg) vg.hidden = false; if (ht) ht.hidden = false;
+    this.applyPhotoLive();
+  }
+
+  exitPhoto() {
+    this.photo.active = false;
+    this.photo.keys = {}; this.photo.drag = null;
+    this.controls.enabled = true;
+    this.camera.fov = this.photo.prevFov || 34; this.camera.updateProjectionMatrix();
+    document.body.classList.remove('photo-mode');
+    const pn = $('#photoPanel'), vg = $('#photoVignette'), ht = $('#photoHint');
+    if (pn) pn.hidden = true; if (vg) vg.hidden = true; if (ht) ht.hidden = true;
+    this.canvas.style.filter = '';
+  }
+
+  applyPhotoLive() {
+    if (!this.canvas) return;
+    const p = (typeof S !== 'undefined' && S.photo) ? S.photo : defaultPhoto();
+    if (!this.photo.active) { this.canvas.style.filter = ''; return; }
+    this.canvas.style.filter = (typeof photoCssFilter === 'function') ? photoCssFilter(p) : '';
+    const vg = $('#photoVignette');
+    if (vg) vg.style.opacity = String(Math.max(0, Math.min(1, Number(p.vignette) || 0)));
+  }
+
+  capturePhoto() {
+    const p = (typeof S !== 'undefined' && S.photo) ? S.photo : defaultPhoto();
+    const res = String(p.resolution || '1920x1080').split('x').map(Number);
+    const W = Math.max(64, res[0] || 1920), H = Math.max(64, res[1] || 1080);
+    const r = this.renderer;
+    const prevPR = r.getPixelRatio();
+    const prevSize = new THREE.Vector2(); r.getSize(prevSize);
+    const prevAspect = this.camera.aspect;
+    r.setPixelRatio(1); r.setSize(W, H, false);
+    this.camera.aspect = W / H; this.camera.updateProjectionMatrix();
+    // full pipeline at output resolution: SSAO + depth-of-field (focus/aperture) + glass absorption
+    this._ensureRT(W, H);
+    this._renderFrame({ capture: true, width: W, height: H });
+    const out = document.createElement('canvas'); out.width = W; out.height = H;
+    const ctx = out.getContext('2d');
+    ctx.filter = (typeof photoCssFilter === 'function') ? photoCssFilter(p) : 'none';
+    ctx.drawImage(r.domElement, 0, 0, W, H);
+    ctx.filter = 'none';
+    const temp = Number(p.temperature) || 0, tint = Number(p.tint) || 0;
+    if (Math.abs(temp) > 0.5) {
+      ctx.save(); ctx.globalCompositeOperation = 'soft-light';
+      ctx.fillStyle = temp > 0 ? `rgba(255,150,60,${Math.min(0.5, Math.abs(temp) / 100 * 0.42)})` : `rgba(70,140,255,${Math.min(0.5, Math.abs(temp) / 100 * 0.42)})`;
+      ctx.fillRect(0, 0, W, H); ctx.restore();
     }
+    if (Math.abs(tint) > 0.5) {
+      ctx.save(); ctx.globalCompositeOperation = 'soft-light';
+      ctx.fillStyle = tint > 0 ? `rgba(255,60,180,${Math.min(0.4, Math.abs(tint) / 100 * 0.3)})` : `rgba(60,255,140,${Math.min(0.4, Math.abs(tint) / 100 * 0.3)})`;
+      ctx.fillRect(0, 0, W, H); ctx.restore();
+    }
+    const vig = Math.max(0, Math.min(1, Number(p.vignette) || 0));
+    if (vig > 0.001) {
+      ctx.save(); ctx.globalCompositeOperation = 'multiply';
+      const g = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.32, W / 2, H / 2, Math.hypot(W, H) * 0.56);
+      g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(0.72, `rgba(${Math.round(255 * (1 - vig * 0.35))},${Math.round(255 * (1 - vig * 0.35))},${Math.round(255 * (1 - vig * 0.35))},1)`); g.addColorStop(1, `rgba(${Math.round(255 * (1 - vig * 0.88))},${Math.round(255 * (1 - vig * 0.88))},${Math.round(255 * (1 - vig * 0.88))},1)`);
+      ctx.fillStyle = g; ctx.fillRect(0, 0, W, H); ctx.restore();
+    }
+    const sharp = Math.max(0, Math.min(2.5, Number(p.sharpen) || 0));
+    if (sharp > 0.02) {
+      try {
+        const img = ctx.getImageData(0, 0, W, H), d = img.data, src = new Uint8ClampedArray(d);
+        const amt = sharp * 0.9;
+        for (let y = 1; y < H - 1; y++) {
+          for (let x = 1; x < W - 1; x++) {
+            const i = (y * W + x) * 4;
+            for (let c = 0; c < 3; c++) {
+              const avg = (src[i - W * 4 + c] + src[i + W * 4 + c] + src[i - 4 + c] + src[i + 4 + c]) * 0.25;
+              d[i + c] = Math.max(0, Math.min(255, src[i + c] + (src[i + c] - avg) * amt));
+            }
+          }
+        }
+        ctx.putImageData(img, 0, 0);
+      } catch (e) { console.warn('sharpen failed', e); }
+    }
+    // restore renderer
+    r.setPixelRatio(prevPR); r.setSize(prevSize.x, prevSize.y, false);
+    this.camera.aspect = prevAspect; this.camera.updateProjectionMatrix();
+    this._lastW = 0; this._lastH = 0; this.resize(); this._histValid = false;
+    const fmt = p.format === 'jpeg' ? 'jpg' : (p.format === 'webp' ? 'webp' : 'png');
+    const mime = fmt === 'jpg' ? 'image/jpeg' : (fmt === 'webp' ? 'image/webp' : 'image/png');
+    out.toBlob((blob) => {
+      if (!blob) { toast('照片生成失败', 'err'); return; }
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = `nfs-garage-${(typeof S !== 'undefined' && S.carId) || 'car'}-${Date.now()}.${fmt}`;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      toast('照片已生成并开始下载', 'ok');
+    }, mime, Math.max(0.4, Math.min(1, Number(p.quality) || 0.92)));
+    return true;
   }
 }
 
@@ -1625,6 +3413,51 @@ function summarize(cfg = S.cfg) {
   const plateAdjChanged = ps.active && JSON.stringify(pAdjNow) !== JSON.stringify(pAdjDef);
   if (plateAdjChanged) { parts.push(`车牌冗余调整${pAdjNow.redundant ? '（手动）' : '（关闭）'}`); changes.push('plateAdj'); }
   const platesSame = !ps.active;   // default is "no plates installed"
+  const paintsNow = cfg.paints || {}, paintsDef = d.paints || {};
+  const paintsChanged = JSON.stringify(paintsNow) !== JSON.stringify(paintsDef);
+  if (paintsChanged) {
+    const zs = Object.keys(paintsNow).filter((zn) => JSON.stringify(paintsNow[zn]) !== JSON.stringify(paintsDef[zn]));
+    const seg = zs.slice(0, 2).map((zn) => {
+      const z = paintsNow[zn], z0 = paintsDef[zn] || {};
+      if (z.color !== z0.color) return `${zn.replace(/^MAT_/, '').slice(0, 16)} ${String(z.color).toUpperCase()}`;
+      if (z.type !== z0.type) return `${PAINT_TYPE_LABELS[z.type] || z.type}`;
+      if (z.color2 !== z0.color2) return `副色 ${String(z.color2).toUpperCase()}`;
+      return `${zn.replace(/^MAT_/, '').slice(0, 14)} 调整`;
+    });
+    parts.push('车漆 ' + seg.join(' / ')); changes.push('paints');
+  }
+  const lightsNow = cfg.lights || {}, lightsDef = d.lights || {};
+  const lightsChanged = JSON.stringify(lightsNow) !== JSON.stringify(lightsDef);
+  if (lightsChanged) {
+    const seg = [];
+    for (const k of ['head', 'tail']) {
+      const a = lightsNow[k] || {}, b = lightsDef[k] || {};
+      if (a.color !== b.color) seg.push(`${k === 'head' ? '头灯' : '尾灯'}色 ${String(a.color).toUpperCase()}`);
+      if (!!a.redundant !== !!b.redundant) seg.push(`${k === 'head' ? '头灯' : '尾灯'}冗余${a.redundant ? '开' : '关'}`);
+      else if (JSON.stringify(normMountAdj(a, 1500)) !== JSON.stringify(normMountAdj(b, 1500))) seg.push(`${k === 'head' ? '头灯' : '尾灯'}手动调整`);
+    }
+    if ((lightsNow.reverse || {}).color !== (lightsDef.reverse || {}).color) seg.push('倒车灯色');
+    if ((lightsNow.interior || {}).color !== (lightsDef.interior || {}).color) seg.push('内饰灯色');
+    parts.push('车灯 ' + seg.slice(0, 3).join(' / ')); changes.push('lights');
+  }
+  const ugNow = cfg.underglow || {}, ugDef = d.underglow || {};
+  const ugChanged = JSON.stringify(ugNow) !== JSON.stringify(ugDef);
+  if (ugChanged) {
+    parts.push(ugNow.installed ? `底盘灯 ${String(ugNow.color || '').toUpperCase()}${ugNow.redundant ? '（冗余）' : ''}` : '底盘灯（未安装）');
+    changes.push('underglow');
+  }
+  const exNow = cfg.exhaust || {}, exDef = d.exhaust || {};
+  const exChanged = JSON.stringify(exNow) !== JSON.stringify(exDef);
+  if (exChanged) {
+    parts.push(exNow.installed ? `排气 ${String(exNow.color || '').toUpperCase()}${exNow.redundant ? '（冗余）' : ''}` : '排气（电动车模式）');
+    changes.push('exhaust');
+  }
+  const steerAngle = Math.round((Number((cfg.steer || {}).angle) || 0) * 10) / 10;
+  const steerChanged = Math.abs(steerAngle) > 0.05;
+  if (steerChanged) { parts.push(`前轮转向 ${steerAngle > 0 ? '+' : ''}${steerAngle}°`); changes.push('steer'); }
+  const alphaNow = cfg.alphaTile || {}, alphaDef = d.alphaTile || {};
+  const alphaChanged = JSON.stringify(alphaNow) !== JSON.stringify(alphaDef);
+  if (alphaChanged) { parts.push('Alpha 预平铺调整'); changes.push('alphaTile'); }
   const dimsSame = ['front', 'rear'].every((ax) => {
     const a = wh[ax], b = (wh.staggered ? dw[ax] : dw.front);
     return Math.abs(a.rim - b.rim) < 0.011 && Math.abs(a.width - b.width) < 0.5 && Math.abs(a.aspect - b.aspect) < 0.011;
@@ -1634,7 +3467,8 @@ function summarize(cfg = S.cfg) {
     && wh.hub === dw.hub && wh.tyre === dw.tyre && wh.brake === dw.brake
     && !!wh.staggered === !!dw.staggered && dimsSame && (wh.brakeScale || 1) === 1 && platesSame
     && !rideChanged && !groundChanged && !offsetsChanged && !glassChanged.length
-    && !wmChanged && !saChanged && !plateAdjChanged;
+    && !wmChanged && !saChanged && !plateAdjChanged
+    && !paintsChanged && !lightsChanged && !ugChanged && !exChanged && !steerChanged && !alphaChanged;
   return { parts, changes, isStock, text: parts.join('；') || '原厂状态' };
 }
 
@@ -1749,6 +3583,9 @@ function updateMeta(stats) {
   const gsegs = GLASS_KEYS.filter((k) => gcStrip[k]).map((k) => `${GLASS_LABELS[k].replace('玻璃', '')} ${gcStrip[k].toUpperCase()}`);
   if (gsegs.length) chips.push(`<span class="strip-chip"><b>玻璃</b> ${esc(gsegs.join(' / '))}</span>`);
   chips.push(`<span class="strip-chip paint"><span class="strip-dot" style="background:${esc(c.paint)}"></span>${esc(c.paint.toUpperCase())}</span>`);
+  if (c.underglow && c.underglow.installed) chips.push(`<span class="strip-chip"><b>底盘灯</b> <span class="strip-dot" style="background:${esc(c.underglow.color)};display:inline-block;vertical-align:-2px"></span> ${esc(String(c.underglow.color).toUpperCase())}${c.underglow.redundant ? ' · 冗余' : ''}</span>`);
+  if (c.exhaust && c.exhaust.installed) chips.push(`<span class="strip-chip"><b>排气</b> ${esc(String(c.exhaust.color).toUpperCase())}${c.exhaust.redundant ? ' · 冗余' : ''}</span>`);
+  if (c.steer && Math.abs(Number(c.steer.angle) || 0) > 0.05) chips.push(`<span class="strip-chip"><b>转向</b> ${fmtSigned(Math.round(Number(c.steer.angle)))}°</span>`);
   if (m.kits.length) {
     const ak = activeKit();
     if (ak) chips.push(`<span class="strip-chip"><span class="tag">整包</span> 套件包 ${esc(ak)}</span>`);
@@ -1828,6 +3665,158 @@ function glassColorsHTML() {
     </div>`;
 }
 
+/* ---------- new parts-tab sections: paint zones, alpha tiling, lights/exhaust ---------- */
+function colorInputHTML(path, color, title) {
+  return `<label class="cfg-color-btn" style="background:${esc(color)}" title="${esc(title || '选择颜色')}"><input type="color" data-cfg-color="${esc(path)}" value="${esc(color)}" aria-label="${esc(title || '颜色')}" /></label>`;
+}
+
+function paintSectionHTML() {
+  const paints = ensurePaintsCfg();
+  const zones = S.manifest.paintZones || [];
+  const primary = Object.keys(paints)[0];
+  const swatches = Array.from(new Set([S.manifest.defaultConfig.paint, ...PAINT_SWATCHES, paints[primary].color])).map((col) =>
+    `<button class="swatch ${col.toLowerCase() === paints[primary].color.toLowerCase() ? 'active' : ''}" data-paint="${esc(col)}" style="background:${esc(col)}" title="${esc(col)}"></button>`).join('');
+  const cards = Object.keys(paints).map((zn, i) => {
+    const z = paints[zn];
+    const meta = zones.find((x) => x.name === zn) || { label: i === 0 ? '主车漆' : '分区车漆', usedBy: [] };
+    const typeOpts = Object.entries(PAINT_TYPE_LABELS).map(([k, v]) => `<option value="${k}" ${z.type === k ? 'selected' : ''}>${v}</option>`).join('');
+    const two = z.type === 'pearl' || z.type === 'chameleon';
+    const rng = (field, label, lo, hi, step) => `<div class="fp-slider"><div class="slider-lab">${label}</div><input class="slider" type="range" data-paint-range="${field}" data-zone="${esc(zn)}" min="${lo}" max="${hi}" step="${step}" value="${z[field]}" style="--fill:${((z[field] - lo) / (hi - lo)) * 100}%" /><div class="fp-val" data-paint-val="${field}" data-zone="${esc(zn)}">${Number(z[field]).toFixed(2)}</div></div>`;
+    return `<div class="paint-zone" data-paint-zone="${esc(zn)}">
+      <div class="paint-zone-head"><div class="paint-zone-name">${esc(meta.label)} <small>${esc(zn)}${meta.usedBy && meta.usedBy.length ? ' · ' + esc(meta.usedBy.join(' / ')) : ''}</small></div>${colorInputHTML('paints.' + zn + '.color', z.color, '主色')}</div>
+      <div class="paint-zone-row"><span class="color-lab">漆型</span><select class="fp-select" data-paint-field="type" data-zone="${esc(zn)}">${typeOpts}</select>${two ? `<span class="color-lab">${z.type === 'pearl' ? '珠光色' : '变色副色'}</span>${colorInputHTML('paints.' + zn + '.color2', z.color2, '副色')}` : ''}</div>
+      ${rng('clearcoat', '清漆强度', 0, 1, 0.01)}
+      ${rng('metallic', '金属度', 0, 1, 0.01)}
+      ${rng('roughness', '粗糙度', 0.02, 1, 0.01)}
+      ${i === 0 ? `<div class="paint-zone-row"><span class="color-lab">快捷色</span></div><div class="swatches" style="margin-top:2px">${swatches}</div>` : ''}
+    </div>`;
+  }).join('');
+  return `<div class="section">
+      <div class="section-head"><div><div class="section-title"><span class="idx">02</span>车漆颜色与类型</div></div><span class="fp-kv"><button class="link-btn" data-reset-paints="1">恢复默认</button><span class="paint-hex">${esc(String(S.cfg.paint).toUpperCase())}</span></span></div>
+      ${cards}
+      <p class="section-note" style="margin-top:4px">支持纯色漆 / 金属漆 / 珠光漆 / 哑光漆 / 变色龙漆；珠光与变色龙可设第二种颜色（副色在掠射角度显现）。清漆强度可单独调整。一台车有多个 <code>carpaint</code> 材质时，每个材质对应一个独立漆区，可分别设色与漆型。</p>
+    </div>`;
+}
+
+function alphaTileHTML() {
+  const mats = S.manifest.alphaTileMats || [];
+  if (!mats.length) return '';
+  const at = ensureAlphaCfg();
+  const cards = mats.map((t) => {
+    const v = at[t.mat] || { enabled: true, tiles: 16, size: 1024, uv: 0 };
+    const sizes = [256, 512, 1024, 2048];
+    if (!sizes.includes(v.size)) sizes.push(v.size); sizes.sort((a, b) => a - b);
+    const opts = sizes.map((sz) => `<option value="${sz}" ${v.size === sz ? 'selected' : ''}>${sz}px</option>`).join('');
+    const uvOpts = [0, 1, 2, 3].map((u) => `<option value="${u}" ${Number(v.uv) === u ? 'selected' : ''}>UV${u}${t.uv === u ? '（原始）' : ''}</option>`).join('');
+    return `<div class="alpha-card" data-alpha-mat="${esc(t.mat)}">
+      <div class="alpha-card-head"><div><div class="alpha-mat-name">${esc(t.mat)}</div><div class="alpha-file">${esc((t.diffuse || '').split('/').pop())}${t.normal ? ' + ' + esc(t.normal.split('/').pop()) : ''}</div></div>
+        <div class="fp-kv"><button class="link-btn" data-reset-alpha="${esc(t.mat)}">恢复默认</button><label class="switch"><input type="checkbox" data-alpha-toggle="${esc(t.mat)}" ${v.enabled ? 'checked' : ''}/><span class="track"></span></label></div></div>
+      ${v.enabled ? `<div class="fp-slider"><div class="slider-lab">平铺次数</div><input class="slider" type="range" data-alpha-range="tiles" data-alpha-mat="${esc(t.mat)}" min="1" max="64" step="1" value="${v.tiles}" style="--fill:${((v.tiles - 1) / 63) * 100}%"/><div class="fp-val" data-alpha-val="tiles" data-alpha-mat="${esc(t.mat)}">${v.tiles} × ${v.tiles}</div></div>
+      <div class="fp-row"><span class="fp-lab">贴图 UV 通道</span><select class="fp-select" data-alpha-uv="${esc(t.mat)}">${uvOpts}</select></div>
+      <div class="fp-row"><span class="fp-lab">最终贴图分辨率</span><select class="fp-select" data-alpha-size="${esc(t.mat)}">${opts}</select></div>` : ''}
+    </div>`;
+  }).join('');
+  return `<div class="section">
+      <div class="section-head"><div><div class="section-title"><span class="idx">06</span>Alpha 小贴图预平铺</div></div><span class="paint-hex">${mats.length} 个材质</span></div>
+      <div class="slot-card">
+        ${cards}
+        <p class="section-note" style="margin-top:6px">检测到 <code>TEX_*Alpha_01</code> 这类重复图案小贴图（如进气格栅网格）。默认开启预平铺：漫反射（含透明通道）与法线贴图会一起平铺成一张 <code>平铺次数 × 平铺次数</code> 的大图（最多 64×64，默认 16×16），再按所选分辨率输出；可单独指定该贴图渲染到哪个 UV 通道（UV0–UV3）。预览与 Blender 导出使用同一张贴图和 UV 设置。若模型上不需要平铺可关闭。</p>
+      </div>
+    </div>`;
+}
+
+function lightFixtureCardHTML(kind) {
+  const info = lightFixtureInfo(S.cfg);
+  const lc = ensureLightsCfg();
+  const o = lc[kind];
+  const infoK = kind === 'head' ? info.head : info.tail;
+  const src = infoK.source;
+  const title = kind === 'head' ? '车头灯' : '车尾灯';
+  const scope = kind === 'head' ? 'lightHead' : 'lightTail';
+  const note = src === 'missing'
+    ? `未检测到${title}的预设安装位（Socket），已自动开启冗余兼容模式：按车身几何估算位置安装，可在下方手动设置位置、照射方向与缩放。`
+    : `已读取${title}预设安装位（Socket）；开启冗余兼容后可手动微调位置 / 照射方向 / 缩放。`;
+  const rows = o.redundant ? `<div class="dims-card" style="margin-top:8px">
+      <div class="dims-head"><div class="dims-title">${title}位置 / 旋转 / 缩放<span>${kind === 'head' ? 'HEADLIGHT' : 'TAILLIGHT'}</span></div><button class="link-btn" id="resetLightAdj_${kind}">复位调整</button></div>
+      ${adjRowHTML(scope, o, 'dx', '前后偏移 X')}${adjRowHTML(scope, o, 'dy', '上下偏移 Y')}${adjRowHTML(scope, o, 'dz', '左右偏移 Z')}
+      ${adjRowHTML(scope, o, 'rx', '旋转 X（俯仰）')}${adjRowHTML(scope, o, 'ry', '旋转 Y（偏航）')}${adjRowHTML(scope, o, 'rz', '旋转 Z（横滚）')}
+      ${adjRowHTML(scope, o, 'scale', '整体缩放')}
+      <p class="section-note" style="margin-top:6px">偏移相对安装位（mm）；旋转按世界轴调整照射方向（度）；缩放影响灯具与光斑大小。头灯为投射光束，尾灯为发光体+光晕。</p></div>` : '';
+  return `<div class="light-card">
+      <div class="light-card-head"><div class="light-card-title">${title} <small>${kind === 'head' ? '遮罩 R 通道 · 投射光束' : '遮罩 G 通道 · 自发光'}</small></div>
+        <div class="fp-kv"><button class="link-btn" data-reset-light="${kind}">恢复默认</button><span class="fp-tag ${src === 'missing' ? 'warn' : 'ok'}">${src === 'missing' ? '冗余估算' : 'Socket'}</span>${colorInputHTML('lights.' + kind + '.color', o.color, title + '颜色')}</div></div>
+      <div class="switch-row" style="margin:8px 0 0" data-toggle>
+        <div><div class="switch-label">${title}冗余兼容（手动调整）</div><div class="switch-desc">${note}</div></div>
+        <label class="switch"><input type="checkbox" id="light${kind === 'head' ? 'Head' : 'Tail'}RedundantToggle" ${o.redundant ? 'checked' : ''}/><span class="track"></span></label>
+      </div>${rows}
+    </div>`;
+}
+
+function lightsSectionHTML() {
+  const lc = ensureLightsCfg();
+  const ug = ensureUnderglowCfg();
+  const ex = ensureExhaustCfg();
+  const info = lightFixtureInfo(S.cfg);
+  const ugSrc = info.underglow.source, exSrc = info.sources.exhaust;
+  const zones = [['front', '前'], ['rear', '后'], ['left', '左'], ['right', '右']];
+  const zoneChips = zones.map(([k, lbl]) => `<button class="chip ${ug.zones[k] ? 'active' : ''}" data-ug-zone="${k}" title="在车身${lbl}侧底部安装灯带">${lbl}</button>`).join('');
+  const zoneLabel = { front: '前部', rear: '后部', left: '左侧', right: '右侧' };
+  const ugZoneCards = UG_ZONES.map((zk) => {
+    const za = (ug.zoneAdj && ug.zoneAdj[zk]) || {};
+    const scope = 'ug' + zk[0].toUpperCase() + zk.slice(1);
+    return `<div class="ug-zone-card ${ug.zones[zk] ? '' : 'off'}">
+      <div class="dims-head"><div class="dims-title">${zoneLabel[zk]}底盘灯${ug.zones[zk] ? '' : '（未启用）'}<span>${zk.toUpperCase()}</span></div><button class="link-btn" data-reset-ug-zone="${zk}">复位</button></div>
+      ${adjRowHTML(scope, za, 'dx', '前后偏移 X')}${adjRowHTML(scope, za, 'dy', '上下偏移 Y')}${adjRowHTML(scope, za, 'dz', '左右偏移 Z')}
+      ${adjRowHTML(scope, za, 'sx', '长度缩放 X')}${adjRowHTML(scope, za, 'sz', '宽度缩放 Z')}
+    </div>`;
+  }).join('');
+  const ugAdj = `<div class="dims-card" style="margin-top:8px">
+      <div class="dims-head"><div class="dims-title">底盘灯整体位置 / 旋转 / 三轴缩放<span>UNDERGLOW · GLOBAL</span></div><button class="link-btn" id="resetUnderglowAdj">复位整体</button></div>
+      ${adjRowHTML('underglow', ug, 'dx', '前后偏移 X')}${adjRowHTML('underglow', ug, 'dy', '上下偏移 Y')}${adjRowHTML('underglow', ug, 'dz', '左右偏移 Z')}
+      ${adjRowHTML('underglow', ug, 'rx', '旋转 X')}${adjRowHTML('underglow', ug, 'ry', '旋转 Y')}${adjRowHTML('underglow', ug, 'rz', '旋转 Z')}
+      ${adjRowHTML('underglow', ug, 'sx', '长度缩放 X')}${adjRowHTML('underglow', ug, 'sy', '厚度缩放 Y')}${adjRowHTML('underglow', ug, 'sz', '宽度缩放 Z')}
+      <div class="fp-subhead" style="margin-top:10px"><span>分区独立调整（前 / 后 / 左 / 右）</span></div>
+      <div class="ug-zones">${ugZoneCards}</div>
+      <p class="section-note" style="margin-top:6px">底盘灯只显示地面柔光光晕与车身照射，不显示灯带本体。先勾选安装并选择发光位置；每个位置（前 / 后 / 左 / 右）都可独立调整偏移与长宽缩放，整体变换作为上层作用于所有分区。</p></div>`;
+  const exAdj = ex.redundant ? `<div class="dims-card" style="margin-top:8px">
+      <div class="dims-head"><div class="dims-title">排气位置 / 旋转 / 缩放<span>EXHAUST</span></div><button class="link-btn" id="resetExhaustAdj">复位调整</button></div>
+      ${adjRowHTML('exhaust', ex, 'dx', '前后偏移 X')}${adjRowHTML('exhaust', ex, 'dy', '上下偏移 Y')}${adjRowHTML('exhaust', ex, 'dz', '左右偏移 Z')}
+      ${adjRowHTML('exhaust', ex, 'rx', '旋转 X')}${adjRowHTML('exhaust', ex, 'ry', '旋转 Y')}${adjRowHTML('exhaust', ex, 'rz', '旋转 Z')}
+      ${adjRowHTML('exhaust', ex, 'sx', '缩放 X')}${adjRowHTML('exhaust', ex, 'sy', '缩放 Y')}${adjRowHTML('exhaust', ex, 'sz', '缩放 Z')}
+      <p class="section-note" style="margin-top:6px">未检测到排气安装位时默认按电动车处理（不安装排气、不冒烟、不回火）；开启冗余兼容并打开「安装排气」后可在估算位置手动安装、调整与调色。</p></div>` : '';
+  return `<div class="section">
+      <div class="section-head"><div><div class="section-title"><span class="idx">07</span>灯光 / 底盘灯 / 排气</div></div><span class="paint-hex">场景开关在右上角</span></div>
+      ${lightFixtureCardHTML('head')}
+      ${lightFixtureCardHTML('tail')}
+      <div class="light-card">
+        <div class="light-card-head"><div class="light-card-title">倒车灯 <small>TEX_Light_Mask B 通道</small></div>${colorInputHTML('lights.reverse.color', lc.reverse.color, '倒车灯颜色')}</div>
+        <div class="light-card-head" style="margin-top:9px"><div class="light-card-title">内饰氛围灯 <small>复用 TEX_Details_INT_D · ARM.R 为遮罩</small></div><div class="fp-kv"><button class="link-btn" data-reset-lights-simple="1">恢复默认</button>${colorInputHTML('lights.interior.color', lc.interior.color, '内饰灯颜色')}</div></div>
+        <p class="section-note" style="margin-top:6px">内饰灯通过自发光贴图自然点亮（无额外灯具）；开 / 关由「场景设置 → 车灯控制」控制。车灯默认全部关闭。</p>
+      </div>
+      <div class="light-card">
+        <div class="light-card-head"><div class="light-card-title">底盘灯 <small>地面柔光 · 不显示灯源</small></div>
+          <div class="fp-kv"><button class="link-btn" data-reset-underglow="1">恢复默认</button><span class="fp-tag ${ugSrc === 'missing' ? 'warn' : 'ok'}">${ugSrc === 'missing' ? '冗余估算' : 'Socket'}</span>${colorInputHTML('underglow.color', ug.color, '底盘灯颜色')}</div></div>
+        <div class="chips" style="margin-top:8px">${zoneChips}</div>
+        <div class="fp-slider"><div class="slider-lab">亮度</div><input class="slider" type="range" data-cfg-range="underglow.brightness" min="0.1" max="3" step="0.05" value="${ug.brightness}" style="--fill:${((ug.brightness - 0.1) / 2.9) * 100}%"/><div class="fp-val" data-cfg-val="underglow.brightness">${Number(ug.brightness).toFixed(2)}×</div></div>
+        <label class="check-row" style="padding:7px 0"><input type="checkbox" id="underglowInstalledToggle" ${ug.installed ? 'checked' : ''}/><span>安装底盘灯<small>默认关闭；点击「安装」、切换发光位置或修改颜色时会自动在场景里打开底盘灯。</small></span></label>
+        <div class="switch-row" style="margin:6px 0 0" data-toggle>
+          <div><div class="switch-label">底盘灯冗余兼容（启用整体变换）</div><div class="switch-desc">${ugSrc === 'missing' ? '未检测到专用底盘灯安装位，已自动开启冗余模式：按车身底部轮廓布置前后左右柔光光晕，并按安装位（若有）或车身底部中心作为整体变换轴心。' : '已读取 PS_NitrogenLight 安装位作为轴心；开启冗余兼容后整体变换生效，分区调整始终可用。'}</div></div>
+          <label class="switch"><input type="checkbox" id="underglowRedundantToggle" ${ug.redundant ? 'checked' : ''}/><span class="track"></span></label>
+        </div>${ugAdj}
+      </div>
+      <div class="light-card">
+        <div class="light-card-head"><div class="light-card-title">排气 / 回火 <small>${exSrc === 'socket' ? '检测到排气管：燃油车' : '未检测到排气安装位：默认电动车'}</small></div>
+          <div class="fp-kv"><button class="link-btn" data-reset-exhaust="1">恢复默认</button><span class="fp-tag ${exSrc === 'socket' ? 'ok' : 'warn'}">${exSrc === 'socket' ? 'TailPipe' : 'EV 模式'}</span>${colorInputHTML('exhaust.color', ex.color, '回火 / 烟雾颜色')}</div></div>
+        <label class="check-row" style="padding:7px 0"><input type="checkbox" id="exhaustInstalledToggle" ${ex.installed ? 'checked' : ''}/><span>安装排气（引擎烟雾 / 回火）<small>${exSrc === 'socket' ? '已检测到排气管安装位，默认安装；关闭后不播放排气烟雾与回火。' : '未检测到排气管安装位：默认按电动车处理，不安装、不冒烟、不回火；如需排气可勾选并在下方冗余设置里手动定位。'}</small></span></label>
+        <div class="switch-row" style="margin:6px 0 0" data-toggle>
+          <div><div class="switch-label">排气冗余兼容（手动安装 / 调整）</div><div class="switch-desc">${exSrc === 'socket' ? '预设排气管安装位可正常读取；开启后可手动偏移、旋转、缩放排气/回火位置。' : '未检测到排气安装位，已自动开启冗余模式；勾选「安装排气」后按车尾底部估算位置安装并释放烟雾/回火。'}</div></div>
+          <label class="switch"><input type="checkbox" id="exhaustRedundantToggle" ${ex.redundant ? 'checked' : ''}/><span class="track"></span></label>
+        </div>${exAdj}
+      </div>
+      <p class="section-note">开灯 / 关灯、引擎启动与回火按钮、前轮转向都在预览区右上角「场景设置」面板。</p>
+    </div>`;
+}
+
 function partsHTML() {
   const m = S.manifest, c = S.cfg, d = m.defaultConfig;
   const ak = activeKit();
@@ -1840,9 +3829,6 @@ function partsHTML() {
       kitBtns.push(`<button class="kit-btn ${ak === kit.id ? 'active' : ''}" data-kit="${esc(kit.id)}"><small>BODY KIT PACK</small>${esc(kit.label)}</button>`);
     }
   }
-  const swatches = Array.from(new Set([d.paint, ...PAINT_SWATCHES, c.paint])).map((col) =>
-    `<button class="swatch ${col.toLowerCase() === c.paint.toLowerCase() ? 'active' : ''}" data-paint="${esc(col)}" style="background:${esc(col)}" title="${esc(col)}"></button>`
-  ).join('');
   const slots = m.slots.filter((s) => s.options.length > 1);
   const slotHTML = slots.length ? slots.map((slot) => {
     const cur = c.parts[slot.id];
@@ -1927,20 +3913,15 @@ function partsHTML() {
       <div class="section-head"><div><div class="section-title"><span class="idx">01</span>快速套件</div><p class="section-sub">一键套用原厂整车，或应用该车自带的整套套件包（含车身、包围与配套轮组）。</p></div></div>
       ${m.kits.length ? `<div class="quick-kits">${kitBtns.join('')}</div>` : `<div class="alert info">该车文件夹中没有整套套件包，可直接在下方逐项选择改装件。</div>`}
     </div>
-    <div class="section">
-      <div class="section-head"><div><div class="section-title"><span class="idx">02</span>车漆颜色</div></div><span class="paint-hex">${esc(c.paint.toUpperCase())}</span></div>
-      <div class="paint-row">
-        <label class="paint-picker" style="background:${esc(c.paint)}" title="自定义颜色"><input type="color" id="paintPicker" value="${esc(c.paint)}" /></label>
-        <div class="swatches">${swatches}</div>
-      </div>
-      <p class="section-note" style="margin-top:9px">车漆颜色会同步到预览和 Blender 车漆材质（金属漆 + 清漆层）。</p>
-    </div>
+    ${paintSectionHTML()}
     ${glassColorsHTML()}
     <div class="section">
       <div class="section-head"><div><div class="section-title"><span class="idx">04</span>外观部件</div></div></div>
       ${slotHTML}
     </div>
-    ${plateHTML}`;
+    ${plateHTML}
+    ${alphaTileHTML()}
+    ${lightsSectionHTML()}`;
 }
 
 /* ---------- wheels tab ---------- */
@@ -2201,22 +4182,23 @@ function rideCardHTML() {
 
 /* ---------- redundant / manual mount UI ---------- */
 function adjBounds(scope, key) {
-  if (key === 'scale') return [50, 250];
+  if (key === 'scale' || key === 'sx' || key === 'sy' || key === 'sz') return [20, 300];
   if (key === 'rx' || key === 'ry' || key === 'rz') return [-180, 180];
-  const lim = scope === 'spoiler' ? 1200 : 400;
+  const isUgScope = scope === 'underglow' || /^ug[A-Z]/.test(scope || '');
+  const lim = scope === 'spoiler' ? 1200 : (scope === 'lightHead' || scope === 'lightTail') ? 1000 : (isUgScope || scope === 'exhaust') ? 1500 : 400;
   return [-lim, lim];
 }
 
 function adjRowHTML(scope, adj, key, label) {
-  const isPct = key === 'scale';
+  const isPct = key === 'scale' || key === 'sx' || key === 'sy' || key === 'sz';
   const [lo, hi] = adjBounds(scope, key);
   const raw = isPct
-    ? (Number.isFinite(Number(adj.scale)) ? Number(adj.scale) * 100 : 100)
+    ? (Number.isFinite(Number(adj[key])) ? Number(adj[key]) * 100 : 100)
     : (Number.isFinite(Number(adj[key])) ? Number(adj[key]) : 0);
   const v = Math.round(Math.max(lo, Math.min(hi, raw)));
   const fill = ((v - lo) / (hi - lo)) * 100;
   const unit = isPct ? '%' : (key[0] === 'r' ? '°' : 'mm');
-  const step = isPct ? 1 : (key[0] === 'r' ? 1 : (scope === 'spoiler' ? 10 : 5));
+  const step = isPct ? 1 : (key[0] === 'r' ? 1 : (scope === 'spoiler' || scope === 'underglow' || scope === 'exhaust' ? 10 : 5));
   return `<div class="slider-row" style="margin-top:6px">
           <div class="slider-lab">${label}</div>
           <input class="slider" type="range" data-adj-scope="${scope}" data-adj-key="${key}" min="${lo}" max="${hi}" step="${step}" value="${v}" style="--fill:${fill}%" />
@@ -2268,9 +4250,9 @@ function spoilerAdjHTML(acc) {
 function presetsHTML() {
   const list = S.presets;
   const items = list.length ? list.map((p) => `<div class="preset-item ${p.id === S.presetId ? 'active' : ''}">
-      <div class="preset-top"><div class="preset-name">${esc(p.name)}</div><div class="preset-time">${esc((p.savedAt || '').replace('T', ' ').slice(5, 16))}</div></div>
+      <div class="preset-top"><div class="preset-name">${esc(p.name)}${p.id === S.defaultPresetId ? ' <span class="preset-default-badge">默认</span>' : ''}</div><div class="preset-time">${esc((p.savedAt || '').replace('T', ' ').slice(5, 16))}</div></div>
       <div class="preset-summary">${esc(p.summary || '原厂状态')}</div>
-      <div class="preset-actions"><button class="btn small primary" data-load="${esc(p.id)}">载入配装</button><button class="btn small danger" data-del="${esc(p.id)}">删除</button></div>
+      <div class="preset-actions"><button class="btn small primary" data-load="${esc(p.id)}">载入配装</button><button class="btn small dark" data-default="${esc(p.id)}" title="设为默认后，下次加载这台车时会自动读取该配装">${p.id === S.defaultPresetId ? '取消默认' : '设为默认'}</button><button class="btn small danger" data-del="${esc(p.id)}">删除</button></div>
     </div>`).join('') : `<div class="empty-state"><b>还没有保存的配装</b>调整好套件、轮毂和尺寸后，在上面起个名字保存吧。<br>配装会按车辆分别存放，随时可以切换回来。</div>`;
   return `
     <div class="save-box">
@@ -2286,6 +4268,7 @@ function presetsHTML() {
     <div class="section">
       <div class="section-head"><div><div class="section-title"><span class="idx">SAVED BUILDS</span>${esc(S.manifest.car.name)} 的配装</div><span class="paint-hex">${list.length} 个</span></div></div>
       ${items}
+      <p class="section-note" style="margin-top:8px">每套配装右侧的「设为默认」会把该存档标记为这台车的默认配装：下次切换到这台车或刷新页面时会自动读取它（同时只能有一套默认配装，可随时取消）。</p>
     </div>`;
 }
 
@@ -2315,17 +4298,84 @@ function scheduleRebuild() {
 
 function setPaintLive(hex) {
   if (!/^#[0-9a-fA-F]{6}$/.test(hex)) return;
+  const paints = ensurePaintsCfg();
+  const primary = Object.keys(paints)[0];
+  paints[primary].color = hex.toLowerCase();
   S.cfg.paint = hex.toLowerCase();
+  S.presetId = null;
+  S.viewer.setPaints(paints, S.cfg.paint);
   S.viewer.setPaint(S.cfg.paint);
   updateMeta();
-  const pk = $('#paintPicker'); if (pk) pk.value = S.cfg.paint;
   const hexEl = $('.paint-hex'); if (hexEl && S.tab === 'parts') hexEl.textContent = S.cfg.paint.toUpperCase();
-  const picker = $('.paint-picker'); if (picker) picker.style.background = S.cfg.paint;
-  $$('.swatch').forEach((s) => s.classList.toggle('active', s.dataset.paint.toLowerCase() === S.cfg.paint));
+  $$('.swatch[data-paint]').forEach((s) => s.classList.toggle('active', s.dataset.paint.toLowerCase() === S.cfg.paint));
+  const zoneEl = document.querySelector(`[data-paint-zone="${CSS.escape(primary)}"] .cfg-color-btn`);
+  if (zoneEl) { zoneEl.style.background = hex; const inp = zoneEl.querySelector('input[type="color"]'); if (inp) inp.value = hex; }
   const sum = summarize();
   $('#stageBuildTag').textContent = sum.isStock ? '原厂状态' : `已改装 · ${sum.changes.length} 项变更`;
-  // update quick kit highlight (paint change makes factory build non-stock)
   if (S.tab === 'parts') $$('.kit-btn').forEach((b) => { if (b.dataset.kit === '__stock') b.classList.toggle('active', sum.isStock); });
+}
+
+/* ---------- new configurator live handlers ---------- */
+function getPath(obj, path) { return path.split('.').reduce((o, k) => (o == null ? o : o[k]), obj); }
+function setPath(obj, path, val) { const ks = path.split('.'); let o = obj; for (let i = 0; i < ks.length - 1; i++) o = o[ks[i]]; o[ks[ks.length - 1]] = val; }
+
+function onCfgColorInput(inp) {
+  const path = inp.dataset.cfgColor;
+  const hex = hexOr(inp.value, '#ffffff');
+  ensureAllCfg();
+  setPath(S.cfg, path, hex);
+  const wrap = inp.closest('.cfg-color-btn'); if (wrap) wrap.style.background = hex;
+  if (path.startsWith('paints.')) {
+    ensurePaintsCfg();
+    if (path === 'paints.' + Object.keys(S.cfg.paints)[0] + '.color') S.cfg.paint = hex;
+    S.viewer.setPaints(S.cfg.paints, S.cfg.paint);
+    S.viewer.setPaint(S.cfg.paint);
+  } else if (path.startsWith('lights.') || path === 'underglow.color' || path === 'exhaust.color') {
+    ensureLightsCfg(); ensureUnderglowCfg(); ensureExhaustCfg();
+    if (path === 'underglow.color' && S.cfg.underglow.installed) S.scene.lights.underglow = true;
+    if (path === 'underglow.color' || S.scene.lights.underglow) ensureUnderglowCfg();
+    S.viewer.syncLighting(S.cfg, S.scene.lights);
+  }
+  updateMeta();
+  S.presetId = null;
+}
+
+function onPaintRangeInput(inp) {
+  const zn = inp.dataset.zone, field = inp.dataset.paintRange;
+  const v = Math.round(parseFloat(inp.value) * 100) / 100;
+  ensurePaintsCfg(); S.cfg.paints[zn][field] = v;
+  inp.style.setProperty('--fill', ((v - Number(inp.min)) / (Number(inp.max) - Number(inp.min)) * 100) + '%');
+  const out = document.querySelector(`[data-paint-val="${field}"][data-zone="${CSS.escape(zn)}"]`);
+  if (out) out.textContent = v.toFixed(2);
+  S.viewer.setPaints(S.cfg.paints, S.cfg.paint);
+  S.presetId = null;
+  updateMeta();
+}
+
+function onCfgRangeInput(inp) {
+  const path = inp.dataset.cfgRange;
+  const v = parseFloat(inp.value);
+  ensureAllCfg();
+  setPath(S.cfg, path, v);
+  inp.style.setProperty('--fill', ((v - Number(inp.min)) / (Number(inp.max) - Number(inp.min)) * 100) + '%');
+  const out = document.querySelector(`[data-cfg-val="${path}"]`);
+  if (out) out.textContent = (path === 'underglow.brightness' ? `${v.toFixed(2)}×` : String(v));
+  S.viewer.syncLighting(S.cfg, S.scene.lights);
+  S.presetId = null;
+  updateMeta();
+}
+
+function onAlphaRangeInput(inp) {
+  const mn = inp.dataset.alphaMat, field = inp.dataset.alphaRange;
+  const v = Math.max(1, Math.min(64, Math.round(Number(inp.value) || 1)));
+  ensureAlphaCfg(); S.cfg.alphaTile[mn][field] = v;
+  inp.style.setProperty('--fill', ((v - 1) / 63 * 100) + '%');
+  const out = document.querySelector(`[data-alpha-val="${field}"][data-alpha-mat="${CSS.escape(mn)}"]`);
+  if (out) out.textContent = `${v} × ${v}`;
+  S.presetId = null; updateMeta();
+  S.viewer.alphaTileCfg = S.cfg.alphaTile;
+  clearTimeout(S._alphaTimer);
+  S._alphaTimer = setTimeout(() => { S.viewer.refreshAlphaMaterials(); }, 120);
 }
 
 function setGlassColorLive(key, hex) {
@@ -2375,6 +4425,8 @@ function applyKit(kitId) {
     S.cfg = next;
   }
   S.presetId = null;
+  ensureAllCfg();
+  S.viewer.setPaints(S.cfg.paints, S.cfg.paint);
   S.viewer.setPaint(S.cfg.paint);
   showManifestState();
   rebuildAndUpdate(false);
@@ -2398,6 +4450,16 @@ function refreshDimsCard(scope) {
 
 function adjTarget(scope) {
   if (scope === 'spoiler') return ensureSpoilerAdj();
+  if (scope === 'lightHead') return ensureLightsCfg().head;
+  if (scope === 'lightTail') return ensureLightsCfg().tail;
+  if (scope === 'underglow') return ensureUnderglowCfg();
+  if (/^ug(Front|Rear|Left|Right)$/.test(scope || '')) {
+    const zn = scope[2].toLowerCase() + scope.slice(3);
+    const ug = ensureUnderglowCfg();
+    ug.zoneAdj = ug.zoneAdj || normZoneAdj({});
+    return ug.zoneAdj[zn];
+  }
+  if (scope === 'exhaust') return ensureExhaustCfg();
   const p = ensurePlatesCfg();
   if (scope === 'plateFront') return p.frontAdj;
   if (scope === 'plateRear') return p.rearAdj;
@@ -2409,7 +4471,8 @@ function applyAdjValue(scope, key, uiVal) {
   const v = Math.round(Math.max(lo, Math.min(hi, Number(uiVal) || 0)));
   const target = adjTarget(scope);
   if (!target) return null;
-  target[key] = key === 'scale' ? Math.round((v / 100) * 1000) / 1000 : v;
+  target[key] = (key === 'scale' || key === 'sx' || key === 'sy' || key === 'sz')
+    ? Math.round((v / 100) * 1000) / 1000 : v;
   S.presetId = null;
   return v;
 }
@@ -2541,6 +4604,113 @@ function resetDims() {
 async function onPanelClick(e) {
   const t = e.target;
   if (t.closest('#resetGlassColors')) { resetGlassColors(); return; }
+  if (t.closest('[data-reset-paints]')) {
+    const dc = S.manifest.defaultConfig;
+    S.cfg.paints = clone(dc.paints || {}); S.cfg.paint = dc.paint;
+    S.presetId = null;
+    S.viewer.setPaints(S.cfg.paints, S.cfg.paint); S.viewer.setPaint(S.cfg.paint);
+    renderPanel(); updateMeta(); toast('车漆已恢复默认'); return;
+  }
+  if (t.closest('[data-reset-light]')) {
+    const k = t.closest('[data-reset-light]').dataset.resetLight;
+    const lc = ensureLightsCfg();
+    const dfl = ((S.manifest.defaultConfig || {}).lights || {})[k] || {};
+    lc[k] = { color: hexOr(dfl.color, k === 'tail' ? '#ff2a1a' : '#f4f7ff'), redundant: typeof dfl.redundant === 'boolean' ? dfl.redundant : false, ...normMountAdj(dfl, 1500) };
+    S.presetId = null;
+    S.viewer.syncLighting(S.cfg, S.scene.lights);
+    renderPanel(); updateMeta();
+    if (S.settingsOpen) renderScenePanel();
+    return;
+  }
+  if (t.closest('[data-reset-lights-simple]')) {
+    const lc = ensureLightsCfg();
+    lc.reverse = { color: '#ffffff' }; lc.interior = { color: '#ffd8a8' };
+    S.presetId = null; S.viewer.syncLighting(S.cfg, S.scene.lights); renderPanel(); updateMeta(); return;
+  }
+  if (t.closest('[data-reset-underglow]')) {
+    const du = ((S.manifest.defaultConfig || {}).underglow) || {};
+    const base = { installed: !!du.installed, zones: Object.assign({ front: true, rear: true, left: true, right: true }, du.zones || {}), color: hexOr(du.color, '#19e3ff'), brightness: Number(du.brightness) || 1, redundant: du.redundant !== false, ...normT3(du, 2000), zoneAdj: normZoneAdj(du.zoneAdj || {}) };
+    if (!base.installed) { S.scene.lights.underglow = false; saveJson('nfs_garage_scene', S.scene); }
+    S.cfg.underglow = base; S.presetId = null;
+    S.viewer.syncLighting(S.cfg, S.scene.lights);
+    renderPanel(); updateMeta();
+    if (S.settingsOpen) renderScenePanel();
+    return;
+  }
+  if (t.closest('[data-reset-ug-zone]')) {
+    const zk = t.closest('[data-reset-ug-zone]').dataset.resetUgZone;
+    const ug = ensureUnderglowCfg();
+    ug.zoneAdj[zk] = normT3({}, 2000);
+    S.presetId = null;
+    S.viewer.syncLighting(S.cfg, S.scene.lights);
+    renderPanel(); updateMeta();
+    return;
+  }
+  if (t.closest('[data-reset-exhaust]')) {
+    const de = ((S.manifest.defaultConfig || {}).exhaust) || {};
+    S.cfg.exhaust = { installed: !!de.installed, color: hexOr(de.color, '#ff7a1a'), redundant: de.redundant !== false, ...normT3(de, 2000) };
+    S.presetId = null;
+    if (!S.cfg.exhaust.installed) { S.engineOn = false; S.viewer.setEngine(false); }
+    S.viewer.syncLighting(S.cfg, S.scene.lights);
+    renderPanel(); updateMeta();
+    if (S.settingsOpen) renderScenePanel();
+    return;
+  }
+  if (t.closest('[data-reset-alpha]')) {
+    const mn = t.closest('[data-reset-alpha]').dataset.resetAlpha;
+    const mats = (S.manifest.alphaTileMats || []);
+    const meta = mats.find((x) => x.mat === mn) || {};
+    ensureAlphaCfg();
+    S.cfg.alphaTile[mn] = { enabled: true, tiles: 16, size: 1024, uv: Number(meta.uv) || 0 };
+    S.presetId = null;
+    S.viewer.alphaTileCfg = S.cfg.alphaTile;
+    S.viewer.refreshAlphaMaterials();
+    renderPanel(); updateMeta(); return;
+  }
+  if (t.closest('#resetLightAdj_head') || t.closest('#resetLightAdj_tail')) {
+    const lc = ensureLightsCfg();
+    const k = t.closest('#resetLightAdj_head') ? 'head' : 'tail';
+    Object.assign(lc[k], normMountAdj({}, 1500));
+    S.presetId = null;
+    S.viewer.syncLighting(S.cfg, S.scene.lights);
+    renderPanel(); updateMeta(); rebuildAndUpdate(false);
+    return;
+  }
+  if (t.closest('#resetUnderglowAdj')) {
+    const ug = ensureUnderglowCfg();
+    Object.assign(ug, normT3({}, 2000));
+    ug.zoneAdj = normZoneAdj({});
+    S.presetId = null;
+    S.viewer.syncLighting(S.cfg, S.scene.lights);
+    renderPanel(); updateMeta(); rebuildAndUpdate(false);
+    return;
+  }
+  if (t.closest('#resetExhaustAdj')) {
+    const ex = ensureExhaustCfg();
+    Object.assign(ex, normT3({}, 2000));
+    S.presetId = null;
+    S.viewer.syncLighting(S.cfg, S.scene.lights);
+    renderPanel(); updateMeta(); rebuildAndUpdate(false);
+    return;
+  }
+  const ugZone = t.closest('[data-ug-zone]');
+  if (ugZone) {
+    const ug = ensureUnderglowCfg();
+    const z = ugZone.dataset.ugZone;
+    ug.zones[z] = !ug.zones[z];
+    ug.installed = true;
+    const anyZone = Object.values(ug.zones).some(Boolean);
+    if (anyZone) {
+      if (lightFixtureInfo(S.cfg).underglow.source === 'missing') ug.redundant = true;
+      S.scene.lights.underglow = true;
+      saveJson('nfs_garage_scene', S.scene);
+    } else S.scene.lights.underglow = false;
+    S.presetId = null;
+    S.viewer.syncLighting(S.cfg, S.scene.lights);
+    renderPanel(); updateMeta();
+    if (S.settingsOpen) renderScenePanel();
+    return;
+  }
   if (t.closest('#resetSpoilerAdj')) {
     const sa = ensureSpoilerAdj();
     Object.assign(sa, normMountAdj({}, 1500));
@@ -2637,6 +4807,8 @@ async function onPanelClick(e) {
   if (t.closest('#btnSavePreset')) { await savePreset(); return; }
   if (t.closest('#btnDownloadPreset')) { downloadPreset(); return; }
   if (t.closest('#btnImportPreset')) { importPresetFile(); return; }
+  const defBtn = t.closest('[data-default]');
+  if (defBtn) { await setPresetDefault(defBtn.dataset.default); return; }
   const loadBtn = t.closest('[data-load]');
   if (loadBtn) { await loadPreset(loadBtn.dataset.load); return; }
   const delBtn = t.closest('[data-del]');
@@ -2681,6 +4853,119 @@ function onPanelChange(e) {
   const t = e.target;
   if (t.dataset && t.dataset.adjNum) { onAdjNumber(t); return; }
   if (t.dataset && t.dataset.wmNum) { onWmNumber(t); return; }
+  if (t.dataset && t.dataset.cfgColor) {
+    onCfgColorInput(t);
+    const path = t.dataset.cfgColor;
+    if (path === 'underglow.color') {
+      const ug = ensureUnderglowCfg();
+      if (ug.installed) { S.scene.lights.underglow = true; saveJson('nfs_garage_scene', S.scene); S.viewer.setLightState(S.scene.lights); }
+    }
+    if (S.settingsOpen) renderScenePanel();
+    updateMeta();
+    return;
+  }
+  if (t.dataset && t.dataset.paintField) {
+    ensurePaintsCfg();
+    const zn = t.dataset.zone;
+    if (t.dataset.paintField === 'type' && PAINT_TYPE_LABELS[t.value]) {
+      S.cfg.paints[zn].type = t.value;
+      S.presetId = null;
+      S.viewer.setPaints(S.cfg.paints, S.cfg.paint);
+      renderPanel(); updateMeta();
+    }
+    return;
+  }
+  if (t.dataset && t.dataset.alphaUv) {
+    ensureAlphaCfg();
+    const mn = t.dataset.alphaUv;
+    S.cfg.alphaTile[mn].uv = Math.max(0, Math.min(3, parseInt(t.value, 10) || 0));
+    S.presetId = null; updateMeta();
+    S.viewer.alphaTileCfg = S.cfg.alphaTile;
+    S.viewer.refreshAlphaMaterials();
+    return;
+  }
+  if (t.dataset && t.dataset.alphaSize) {
+    ensureAlphaCfg();
+    const mn = t.dataset.alphaSize;
+    S.cfg.alphaTile[mn].size = Math.max(128, Math.min(4096, parseInt(t.value, 10) || 1024));
+    S.presetId = null; updateMeta();
+    S.viewer.alphaTileCfg = S.cfg.alphaTile;
+    S.viewer.refreshAlphaMaterials();
+    return;
+  }
+  if (t.dataset && t.dataset.alphaToggle) {
+    ensureAlphaCfg();
+    const mn = t.dataset.alphaToggle;
+    S.cfg.alphaTile[mn].enabled = !!t.checked;
+    S.presetId = null;
+    renderPanel(); updateMeta();
+    S.viewer.alphaTileCfg = S.cfg.alphaTile;
+    S.viewer.refreshAlphaMaterials();
+    return;
+  }
+  if (t.id === 'lightHeadRedundantToggle' || t.id === 'lightTailRedundantToggle') {
+    const lc = ensureLightsCfg();
+    const k = t.id === 'lightHeadRedundantToggle' ? 'head' : 'tail';
+    lc[k].redundant = !!t.checked;
+    S.presetId = null;
+    S.viewer.syncLighting(S.cfg, S.scene.lights);
+    renderPanel(); updateMeta();
+    if (S.settingsOpen) renderScenePanel();
+    return;
+  }
+  if (t.id === 'underglowInstalledToggle') {
+    const ug = ensureUnderglowCfg();
+    ug.installed = !!t.checked;
+    if (ug.installed) {
+      const info = lightFixtureInfo(S.cfg);
+      if (info.underglow.source === 'missing' && !ug.redundant) ug.redundant = true;
+      S.scene.lights.underglow = true; saveJson('nfs_garage_scene', S.scene);
+      toast('已安装底盘灯，并在场景中自动打开');
+    } else {
+      S.scene.lights.underglow = false; saveJson('nfs_garage_scene', S.scene);
+    }
+    S.presetId = null;
+    S.viewer.syncLighting(S.cfg, S.scene.lights);
+    renderPanel(); updateMeta();
+    if (S.settingsOpen) renderScenePanel();
+    return;
+  }
+  if (t.id === 'underglowRedundantToggle') {
+    const ug = ensureUnderglowCfg();
+    ug.redundant = !!t.checked;
+    S.presetId = null;
+    S.viewer.syncLighting(S.cfg, S.scene.lights);
+    renderPanel(); updateMeta();
+    if (S.settingsOpen) renderScenePanel();
+    return;
+  }
+  if (t.id === 'exhaustInstalledToggle') {
+    const ex = ensureExhaustCfg();
+    ex.installed = !!t.checked;
+    if (ex.installed) {
+      const info = lightFixtureInfo(S.cfg);
+      if (info.sources.exhaust === 'missing' && !ex.redundant) {
+        ex.redundant = true;
+        toast('未检测到排气安装位：已开启冗余兼容并按估算位置手动安装排气');
+      }
+    } else if (S.viewer) {
+      S.viewer.setEngine(false); S.engineOn = false;
+    }
+    S.presetId = null;
+    S.viewer.syncLighting(S.cfg, S.scene.lights);
+    renderPanel(); updateMeta();
+    if (S.settingsOpen) renderScenePanel();
+    return;
+  }
+  if (t.id === 'exhaustRedundantToggle') {
+    const ex = ensureExhaustCfg();
+    ex.redundant = !!t.checked;
+    S.presetId = null;
+    S.viewer.syncLighting(S.cfg, S.scene.lights);
+    renderPanel(); updateMeta();
+    if (S.settingsOpen) renderScenePanel();
+    return;
+  }
   if (t.id === 'spoilerRedundantToggle') {
     const sa = ensureSpoilerAdj();
     sa.enabled = !!t.checked;
@@ -2738,6 +5023,10 @@ function onPanelChange(e) {
 
 function onPanelInput(e) {
   const t = e.target;
+  if (t.dataset && t.dataset.cfgColor) { onCfgColorInput(t); return; }
+  if (t.dataset && t.dataset.paintRange) { onPaintRangeInput(t); return; }
+  if (t.dataset && t.dataset.cfgRange) { onCfgRangeInput(t); return; }
+  if (t.dataset && t.dataset.alphaRange) { onAlphaRangeInput(t); return; }
   if (t.dataset && t.dataset.adjKey) { onAdjSlider(t); return; }
   if (t.dataset && t.dataset.wmKey) { onWmSlider(t); return; }
   if (t.classList && t.classList.contains('glass-picker')) { setGlassColorLive(t.dataset.glass, t.value); return; }
@@ -2751,6 +5040,7 @@ async function refreshPresets() {
   try {
     const r = await api(`/api/presets?car=${encodeURIComponent(S.carId)}`);
     S.presets = r.presets || [];
+    S.defaultPresetId = r.defaultId || null;
   } catch (e) { S.presets = []; }
 }
 
@@ -2766,7 +5056,18 @@ async function savePreset() {
   } catch (e) { toast('保存失败：' + e.message, 'err'); }
 }
 
-async function loadPreset(id) {
+async function setPresetDefault(id) {
+  const makeDefault = S.defaultPresetId !== id;
+  try {
+    await api('/api/presets/default', { method: 'POST', body: JSON.stringify({ carId: S.carId, id: makeDefault ? id : null }) });
+    await refreshPresets();
+    renderPanel();
+    const p = S.presets.find((x) => x.id === id);
+    toast(makeDefault ? `已将「${p ? p.name : ''}」设为默认配装：下次加载这台车时自动读取` : '已取消默认配装', 'ok');
+  } catch (e) { toast('设置默认配装失败：' + e.message, 'err'); }
+}
+
+async function loadPreset(id, opts = {}) {
   const p = S.presets.find((x) => x.id === id);
   if (!p) return;
   S.cfg = clone(S.manifest.defaultConfig);
@@ -2814,11 +5115,20 @@ async function loadPreset(id) {
   S.cfg.wheels.groundPlace = pw.groundPlace !== false;
   for (const k of OFFSET_KEYS) S.cfg.wheels[k] = offsetVal(pw[k]);
   S.cfg.wheels.manual = normWheelManual(pw.manual, (S.manifest.defaultConfig.wheels || {}).manual || {});
+  // new appearance / lighting fields
+  if (pc.paints && typeof pc.paints === 'object') S.cfg.paints = clone(pc.paints);
+  if (pc.lights && typeof pc.lights === 'object') S.cfg.lights = clone(pc.lights);
+  if (pc.underglow && typeof pc.underglow === 'object') S.cfg.underglow = clone(pc.underglow);
+  if (pc.exhaust && typeof pc.exhaust === 'object') S.cfg.exhaust = clone(pc.exhaust);
+  if (pc.steer && typeof pc.steer === 'object') S.cfg.steer = clone(pc.steer);
+  if (pc.alphaTile && typeof pc.alphaTile === 'object') S.cfg.alphaTile = clone(pc.alphaTile);
+  ensureAllCfg();
   S.presetId = p.id; S.presetName = p.name;
+  S.viewer.setPaints(S.cfg.paints, S.cfg.paint);
   S.viewer.setPaint(S.cfg.paint);
   showManifestState();
   await rebuildAndUpdate(false);
-  toast(`已载入「${p.name}」`, 'ok');
+  if (!opts.silent) toast(`已载入「${p.name}」`, 'ok');
 }
 
 async function deletePreset(id) {
@@ -2911,6 +5221,8 @@ function renderExportForm() {
     <div class="anim-pills">${pills}</div>
     <label class="check-row"><input type="checkbox" id="expAnims" checked ${carAnims.length ? '' : 'disabled'} /><span>烘焙并附带车辆动画<small>车门、尾翼、DRS、灯光等 PSA 动画会转成 Blender Action，保留 30fps 关键帧。</small></span></label>
     <label class="check-row"><input type="checkbox" id="expCommon" ${commonCount ? '' : 'disabled'} /><span>附带通用展示动画（可选，${commonCount} 个）<small>来自 <code>Common/Animation</code>，例如车身怠速、舞蹈、直线加速等。会增加导出时间和文件体积。</small></span></label>
+    <label class="check-row"><input type="checkbox" id="expScene" checked /><span>附带预览场景设置<small>把当前场景外壳（暗棚 / 清晨 / 白昼 / 傍晚 / 午夜 / 自定义 EXR 环境）、棚灯（最多 3 盏）、阴影柔和度、车灯开关、底盘灯（分区）与排气位置一并写入 .blend。</small></span></label>
+    <label class="check-row"><input type="checkbox" id="expSteer" checked /><span>附带前轮转向角度<small>把「场景设置 → 前轮转向」的当前角度同步到导出工程的前轮与方向盘骨骼。</small></span></label>
     <label class="check-row"><input type="checkbox" id="expOpen" checked /><span>生成完成后自动打开 Blender 窗口<small>取消勾选则只保存 .blend，不启动 Blender。</small></span></label>
     <div class="alert info" style="margin:10px 0 0"><div><b>关于 LOD：</b>当前资源只导出了 LOD0 网格，<code>props.txt</code> 里的 <code>LODInfo</code> 只是引擎参数。因此 LOD1+ 将由 Blender 对 LOD0 外观件自动减面生成（55% / 28% / 12% / 5.5%），放在独立的隐藏集合里，可随时开关对比。</div></div>
     <div class="modal-foot">
@@ -2928,13 +5240,16 @@ async function startExport() {
   const includeAnims = $('#expAnims').checked;
   const includeCommon = $('#expCommon').checked;
   const openBlender = $('#expOpen').checked;
+  const includeScene = $('#expScene') ? $('#expScene').checked : true;
+  const includeSteer = $('#expSteer') ? $('#expSteer').checked : true;
   S.exportLabel = label;
   try {
     const r = await api('/api/export', {
       method: 'POST',
       body: JSON.stringify({
         carId: S.carId, config: S.cfg, label,
-        options: { lods, animations: includeAnims ? 'all' : 'none', includeCommonAnims: includeCommon, openBlender },
+        options: { lods, animations: includeAnims ? 'all' : 'none', includeCommonAnims: includeCommon, openBlender,
+                   includeScene, includeSteer, scene: clone(S.scene) },
       }),
     });
     S.exportJob = r.job;
@@ -3078,10 +5393,17 @@ async function selectCar(id) {
     const m = await api('/api/manifest/' + encodeURIComponent(id));
     S.manifest = m;
     S.cfg = clone(m.defaultConfig);
+    ensureAllCfg();
     S.tab = 'parts';
+    S.doors = { L: false, R: false }; S.engineOn = false; S.currentAnimId = '';
+    S.defaultPresetId = null;
+    loadAnimSlots();
     if (S.carId !== id) return;
     S.viewer.onAnimFrame = updateAnimUI;
     S.viewer.setManifest(m);
+    S.viewer.setEngine(false);
+    S.viewer.alphaTileCfg = S.cfg.alphaTile;
+    S.viewer.setPaints(S.cfg.paints, S.cfg.paint);
     S.viewer.setPaint(S.cfg.paint);
     await S.viewer.prepareAnimations(m);
     setupAnimBar(m);
@@ -3091,8 +5413,17 @@ async function selectCar(id) {
     updateMeta();
     setLoading(true, '正在加载部件与贴图…');
     await refreshPresets();
+    let autoDefault = false;
+    if (S.defaultPresetId && S.presets.some((p) => p.id === S.defaultPresetId)) {
+      const dp = S.presets.find((p) => p.id === S.defaultPresetId);
+      await loadPreset(S.defaultPresetId, { silent: true });
+      autoDefault = true;
+      toast(`已自动加载默认配装「${dp.name}」`, 'ok');
+    }
     if (S.tab === 'presets') renderPanel();
-    await rebuildAndUpdate(true);
+    if (!autoDefault) await rebuildAndUpdate(true);
+    if (S.settingsOpen) renderScenePanel();
+    if (S.photoMode) { S.viewer.applyPhotoLive(); syncPhotoUI(); }
     localStorage.setItem('nfs_garage_last_car', id);
     // hash without triggering reload
     history.replaceState(null, '', '#' + encodeURIComponent(id));
@@ -3129,11 +5460,12 @@ function setupAnimBar(m) {
   sel.value = '';
   bar.hidden = false;
   $('#animSpeed').value = '1';
-  $('#animLoop').checked = true;
+  $('#animLoop').checked = !!(S.scene && S.scene.animStopEnd === false);
   $('#animScrub').value = 0;
   $('#animTime').textContent = '0.00 / 0.00s';
   $('#animPlay').textContent = '▶';
   updateAnimTuneUI();
+  if (S.settingsOpen) renderScenePanel();
 }
 
 function currentAnimObj() {
@@ -3141,27 +5473,68 @@ function currentAnimObj() {
   return (S.manifest.animations || []).find((a) => a.id === S.currentAnimId) || null;
 }
 
+function animBaseRot(a) {
+  return {
+    perm: (Array.isArray(a.rotPerm) && a.rotPerm.length === 3 ? a.rotPerm : [0, 2, 1]).slice(),
+    signs: (Array.isArray(a.rotSigns) && a.rotSigns.length === 3 ? a.rotSigns : [-1, -1, -1]).slice(),
+  };
+}
+function animSideFix(a, side) {
+  const base = animBaseRot(a);
+  const sf = a.sideFixes && a.sideFixes[side];
+  if (sf && Array.isArray(sf.perm) && sf.perm.length === 3 && Array.isArray(sf.signs) && sf.signs.length === 3) {
+    return { perm: sf.perm.slice(), signs: sf.signs.slice(), custom: true };
+  }
+  return { perm: base.perm, signs: base.signs, custom: false };
+}
+function animSidesOf(a) {
+  return (a && a.doorSides) ? Object.keys(a.doorSides).filter((k) => a.doorSides[k] && a.doorSides[k].length) : [];
+}
+
 function updateAnimTuneUI(savedText = '') {
   const panel = $('#animTune');
   if (!panel) return;
   const a = currentAnimObj();
   const ctrls = $$('button, input', panel);
-  const mapEl = $('#tuneMap'), targetEl = $('#tuneTarget'), savedEl = $('#tuneSaved');
+  const mapEl = $('#tuneMap'), targetEl = $('#tuneTarget'), savedEl = $('#tuneSaved'), sidesEl = $('#tuneSides');
   if (!a) {
     if (targetEl) targetEl.textContent = '请先在动画条选择一段动画';
     if (mapEl) mapEl.textContent = '—';
     if (savedEl) savedEl.textContent = '';
     ctrls.forEach((el) => { el.disabled = true; });
+    if (sidesEl) { sidesEl.hidden = true; sidesEl.innerHTML = ''; }
     return;
   }
   ctrls.forEach((el) => { el.disabled = false; });
-  const perm = Array.isArray(a.rotPerm) && a.rotPerm.length === 3 ? a.rotPerm : [0, 2, 1];
-  const signs = Array.isArray(a.rotSigns) && a.rotSigns.length === 3 ? a.rotSigns : [-1, -1, -1];
+  const { perm, signs } = animBaseRot(a);
   const axis = ['X', 'Y', 'Z'];
-  if (mapEl) mapEl.textContent = axis.map((nm, i) => `${nm}←${signs[i] > 0 ? '+' : '−'}${axis[perm[i]]}`).join(' · ');
-  if (targetEl) targetEl.textContent = `${a.label || a.name || '动画'}${a.rotFix ? ' · 默认：' + a.rotFix : ''}`;
-  $$('[data-tune-flip]', panel).forEach((cb) => { cb.checked = signs[Number(cb.dataset.tuneFlip)] < 0; });
+  const mapText = (p, s) => axis.map((nm, i) => `${nm}←${s[i] > 0 ? '+' : '−'}${axis[p[i]]}`).join(' · ');
+  if (mapEl) mapEl.textContent = mapText(perm, signs);
+  const sides = animSidesOf(a);
+  if (targetEl) targetEl.textContent = `${a.label || a.name || '动画'}${a.rotFix ? ' · 默认：' + a.rotFix : ''}${sides.length ? ' · 检测到车门骨骼：可左右分别修正' : ''}`;
+  $$('[data-tune-flip]', panel).forEach((cb) => { if (cb.dataset.tuneFlip) cb.checked = signs[Number(cb.dataset.tuneFlip)] < 0; });
   if (savedEl) savedEl.textContent = savedText || (a.override ? '当前：已自定义并保存' : '当前：默认映射');
+  if (sidesEl) {
+    if (!sides.length) { sidesEl.hidden = true; sidesEl.innerHTML = ''; }
+    else {
+      sidesEl.hidden = false;
+      sidesEl.innerHTML = sides.map((sk) => {
+        const eff = animSideFix(a, sk);
+        const nm = sk === 'L' ? '左侧车门（驾驶侧）' : '右侧车门（乘员侧）';
+        return `<div class="tune-side-block" data-side-block="${sk}">
+          <div class="tune-side-title">${nm} · ${a.doorSides[sk].length} 根骨骼 · ${eff.custom ? '已单独修正' : '跟随整体'}</div>
+          <div class="tune-row"><span class="tune-lab">映射</span><span class="tune-map"><code data-side-map="${sk}">${mapText(eff.perm, eff.signs)}</code></span>
+            <button class="tune-btn" data-tune-side="${sk}" data-tune-side-act="invert">整体反向</button>
+            <button class="tune-btn subtle" data-tune-side="${sk}" data-tune-side-act="reset">跟随整体</button></div>
+          <div class="tune-row"><span class="tune-lab">翻转</span>${[0, 1, 2].map((i) => `<label class="tune-chk"><input type="checkbox" data-tune-side="${sk}" data-tune-side-flip="${sk}" data-idx="${i}" ${eff.signs[i] < 0 ? 'checked' : ''}/> ${axis[i]} 翻转</label>`).join('')}</div>
+          <div class="tune-row"><span class="tune-lab">对调</span>
+            <button class="tune-btn" data-tune-side="${sk}" data-tune-side-swap="${sk}" data-pair="01">X ↔ Y</button>
+            <button class="tune-btn" data-tune-side="${sk}" data-tune-side-swap="${sk}" data-pair="12">Y ↔ Z</button>
+            <button class="tune-btn" data-tune-side="${sk}" data-tune-side-swap="${sk}" data-pair="02">X ↔ Z</button></div>
+        </div>`;
+      }).join('');
+    }
+  }
 }
 
 async function saveAnimTransform(animId, body, savedLabel) {
@@ -3174,6 +5547,7 @@ async function saveAnimTransform(animId, body, savedLabel) {
     S.availableAnims = (S.availableAnims || []).map((x) => byId.get(x.id) || x);
     if (S.viewer) await S.viewer.refreshAnimationTransform(animId);
     updateAnimTuneUI(savedLabel || '已保存，导出时生效');
+    if (S.settingsOpen) renderScenePanel();
   } catch (e) {
     console.error(e);
     toast('保存动画修正失败：' + e.message, 'err');
@@ -3181,35 +5555,62 @@ async function saveAnimTransform(animId, body, savedLabel) {
 }
 
 function onAnimTuneClick(e) {
-  const btn = e.target.closest ? e.target.closest('[data-tune], [data-tune-swap]') : null;
-  if (!btn || btn.disabled) return;
   const a = currentAnimObj();
   if (!a) return;
-  let perm = (Array.isArray(a.rotPerm) && a.rotPerm.length === 3 ? a.rotPerm : [0, 2, 1]).slice();
-  let signs = (Array.isArray(a.rotSigns) && a.rotSigns.length === 3 ? a.rotSigns : [-1, -1, -1]).slice();
+  const sideBtn = e.target.closest ? e.target.closest('[data-tune-side]') : null;
+  const sideSwap = e.target.closest ? e.target.closest('[data-tune-side-swap]') : null;
+  if (sideBtn || sideSwap) {
+    if ((sideBtn || sideSwap).disabled) return;
+    const side = (sideBtn || sideSwap).dataset.tuneSide;
+    const eff = animSideFix(a, side);
+    let perm = eff.perm.slice(), signs = eff.signs.slice();
+    const sideLabel = side === 'L' ? '左侧车门' : '右侧车门';
+    if (sideBtn) {
+      const act = sideBtn.dataset.tuneSideAct;
+      if (act === 'reset') { saveAnimTransform(a.id, { side, reset: true }, `${sideLabel}已恢复跟随整体`); return; }
+      if (act === 'invert') signs = signs.map((v) => -v);
+    } else if (sideSwap) {
+      const pair = sideSwap.dataset.pair || '01';
+      const i = Number(pair[0]), j = Number(pair[1]);
+      const tp = perm[i]; perm[i] = perm[j]; perm[j] = tp;
+      const ts = signs[i]; signs[i] = signs[j]; signs[j] = ts;
+    }
+    saveAnimTransform(a.id, { side, perm, signs }, `${sideLabel}修正已保存，导出时生效`);
+    return;
+  }
+  const btn = e.target.closest ? e.target.closest('[data-tune], [data-tune-swap]') : null;
+  if (!btn || btn.disabled) return;
+  const { perm, signs } = (() => {
+    const base = animBaseRot(a); let p = base.perm.slice(), s = base.signs.slice();
+    if (btn.dataset.tune === 'invert') s = s.map((v) => -v);
+    else if (btn.dataset.tuneSwap) { const i = Number(btn.dataset.tuneSwap[0]), j = Number(btn.dataset.tuneSwap[1]); const tp = p[i]; p[i] = p[j]; p[j] = tp; const ts = s[i]; s[i] = s[j]; s[j] = ts; }
+    return { perm: p, signs: s };
+  })();
   if (btn.dataset.tune === 'reset') {
     saveAnimTransform(a.id, { reset: true }, '已恢复默认');
     return;
   }
-  if (btn.dataset.tune === 'invert') {
-    signs = signs.map((v) => -v);
-  } else if (btn.dataset.tuneSwap) {
-    const i = Number(btn.dataset.tuneSwap[0]), j = Number(btn.dataset.tuneSwap[1]);
-    const tp = perm[i]; perm[i] = perm[j]; perm[j] = tp;
-    const ts = signs[i]; signs[i] = signs[j]; signs[j] = ts;
-  } else {
-    return;
+  if (btn.dataset.tune === 'invert' || btn.dataset.tuneSwap) {
+    saveAnimTransform(a.id, { perm, signs }, '已保存，导出时生效');
   }
-  saveAnimTransform(a.id, { perm, signs }, '已保存，导出时生效');
 }
 
 function onAnimTuneFlip(e) {
   const cb = e.target;
-  if (!cb.matches || !cb.matches('[data-tune-flip]')) return;
+  if (!cb.matches) return;
   const a = currentAnimObj();
+  if (cb.matches('[data-tune-side-flip]')) {
+    if (!a) { cb.checked = !cb.checked; return; }
+    const side = cb.dataset.tuneSide || cb.dataset.tuneSideFlip;
+    const eff = animSideFix(a, side);
+    const i = Number(cb.dataset.idx);
+    eff.signs[i] = -eff.signs[i];
+    saveAnimTransform(a.id, { side, perm: eff.perm, signs: eff.signs }, `${side === 'L' ? '左侧车门' : '右侧车门'}修正已保存，导出时生效`);
+    return;
+  }
+  if (!cb.matches('[data-tune-flip]')) return;
   if (!a) { cb.checked = !cb.checked; return; }
-  const perm = (Array.isArray(a.rotPerm) && a.rotPerm.length === 3 ? a.rotPerm : [0, 2, 1]).slice();
-  const signs = (Array.isArray(a.rotSigns) && a.rotSigns.length === 3 ? a.rotSigns : [-1, -1, -1]).slice();
+  const { perm, signs } = animBaseRot(a);
   const i = Number(cb.dataset.tuneFlip);
   signs[i] = -signs[i];
   saveAnimTransform(a.id, { perm, signs }, '已保存，导出时生效');
@@ -3236,9 +5637,12 @@ function bindAnimEvents() {
     const a = (S.availableAnims || []).find((x) => x.id === id);
     if (!a) return;
     updateAnimTuneUI();
-    const ok = await S.viewer.playAnimation(a, true);
+    const loop = S.scene && S.scene.animStopEnd === false;
+    const ok = await S.viewer.playAnimation(a, true, { loop });
     if (!ok) { $('#animSelect').value = ''; S.currentAnimId = ''; }
+    S.doors = { L: false, R: false };
     updateAnimTuneUI();
+    if (S.settingsOpen) renderScenePanel();
   });
   const tuneBtn = $('#animTuneBtn'), tunePanel = $('#animTune');
   if (tuneBtn && tunePanel) {
@@ -3258,7 +5662,10 @@ function bindAnimEvents() {
       S.currentAnimId = first.id;
       $('#animSelect').value = first.id;
       updateAnimTuneUI();
-      S.viewer.playAnimation(first, true);
+      const loop = S.scene && S.scene.animStopEnd === false;
+      S.doors = { L: false, R: false };
+      S.viewer.playAnimation(first, true, { loop });
+      if (S.settingsOpen) renderScenePanel();
     } else {
       S.viewer.toggleAnimation();
     }
@@ -3273,13 +5680,691 @@ function bindAnimEvents() {
   });
   $('#animLoop').addEventListener('change', (e) => {
     if (S.viewer.anim) S.viewer.anim.loop = !!e.target.checked;
+    if (S.scene) { S.scene.animStopEnd = !e.target.checked; saveJson('nfs_garage_scene', S.scene); }
+    const cb = $('#spAnimStopEnd'); if (cb) cb.checked = !!S.scene.animStopEnd;
+    if (S.settingsOpen) renderScenePanel();
   });
   document.addEventListener('keydown', (e) => {
     if (e.code !== 'Space') return;
+    if (S.photoMode) return;
     const tag = (e.target.tagName || '').toUpperCase();
     if (['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(tag)) return;
     if (!$('#modalBackdrop').hidden) return;
     if (S.viewer && S.viewer.anim && S.viewer.anim.anim) { e.preventDefault(); S.viewer.toggleAnimation(); }
+  });
+}
+
+/* ==========================================================================
+   Scene settings panel & photo mode UI
+   ========================================================================== */
+function newAnimSlot() {
+  return { id: 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), animId: '', reverse: false };
+}
+function animSlotsKey() { return 'nfs_garage_animslots_' + (S.carId || 'none'); }
+function loadAnimSlots() {
+  let arr = [];
+  try { arr = JSON.parse(localStorage.getItem(animSlotsKey()) || '[]'); } catch (e) { arr = []; }
+  S.animSlots = Array.isArray(arr) ? arr.filter((x) => x && x.id).map((x) => ({ id: String(x.id), animId: String(x.animId || ''), reverse: !!x.reverse })) : [];
+  if (!S.animSlots.length) S.animSlots = [newAnimSlot()];
+}
+function saveAnimSlots() { try { localStorage.setItem(animSlotsKey(), JSON.stringify(S.animSlots || [])); } catch (e) {} }
+
+function doorAnimFor(side) {
+  const list = (S.availableAnims || []).filter((a) => a.doorSides && a.doorSides[side] && a.doorSides[side].length);
+  if (!list.length) return null;
+  return list.find((a) => /door|车门/i.test((a.name || '') + (a.label || ''))) || list[0];
+}
+
+function spSliderRow(label, attrs, val, lo, hi, step, unit, disp) {
+  const fill = ((val - lo) / Math.max(1e-6, hi - lo)) * 100;
+  const text = disp != null ? disp : (unit === '%' ? `${Math.round(val * 100)}%` : (unit === '°' ? `${Math.round(val)}°` : (unit === 'x' ? `${Math.round(val * 100) / 100}×` : (unit === 'mm' ? `${Math.round(val * 100) / 100} mm` : `${Math.round(val * 100) / 100}`))));
+  return `<div class="fp-slider"><div class="slider-lab">${label}</div><input class="slider" type="range" ${attrs} min="${lo}" max="${hi}" step="${step}" value="${val}" style="--fill:${fill}%"/><div class="fp-val" data-sp-val>${text}</div></div>`;
+}
+
+function studioCardHTML(st, i, studioOn) {
+  const typeOpts = Object.entries(STUDIO_TYPES).map(([k, v]) => `<option value="${k}" ${st.type === k ? 'selected' : ''}>${v}</option>`).join('');
+  const rng = (field, label, val, lo, hi, step, unit, axis = '') => {
+    const fill = ((val - lo) / Math.max(1e-6, hi - lo)) * 100;
+    const disp = unit === 'mm' ? `${Number(val).toFixed(1)}` : unit === '°' ? `${Math.round(val)}°` : `${Number(val).toFixed(2)}${unit === 'x' ? '×' : ''}`;
+    return `<div class="fp-slider"><div class="slider-lab">${label}</div><input class="slider" type="range" data-studio-range="${field}" data-si="${i}" ${axis !== '' ? `data-axis="${axis}"` : ''} min="${lo}" max="${hi}" step="${step}" value="${val}" style="--fill:${fill}%"/><div class="fp-val" data-sp-val>${disp}</div></div>`;
+  };
+  return `<div class="fp-studio" data-studio="${i}" style="${studioOn && st.enabled ? '' : 'opacity:.62'}">
+    <div class="fp-studio-head"><div class="fp-studio-title"><span class="fp-dot ${studioOn && st.enabled ? 'on' : ''}"></span>棚灯 ${i + 1}</div>
+      <div class="fp-kv">
+        <label class="fp-mini" style="padding:0 6px;gap:3px"><input type="checkbox" data-studio-field="enabled" data-si="${i}" ${st.enabled ? 'checked' : ''}/>开</label>
+        <input type="color" data-studio-color="${i}" value="${st.color}" style="width:26px;height:24px;border:0;background:transparent;padding:0" title="灯光颜色" />
+        <select class="fp-select" data-studio-field="type" data-si="${i}" style="width:92px">${typeOpts}</select>
+        <button class="link-btn" data-studio-reset="${i}" title="将此棚灯恢复为默认设置">重置</button>
+      </div></div>
+    ${rng('intensity', '亮度', st.intensity, 0, 8, 0.1, 'x')}
+    ${rng('pos', '位置 X', st.pos[0], -10, 10, 0.2, 'mm', 0)}
+    ${rng('pos', '位置 Y', st.pos[1], -10, 10, 0.2, 'mm', 1)}
+    ${rng('pos', '位置 Z', st.pos[2], -10, 10, 0.2, 'mm', 2)}
+    ${rng('target', '目标 X', st.target[0], -10, 10, 0.2, 'mm', 0)}
+    ${rng('target', '目标 Y', st.target[1], -10, 10, 0.2, 'mm', 1)}
+    ${rng('target', '目标 Z', st.target[2], -10, 10, 0.2, 'mm', 2)}
+    ${(st.type === 'spot' || st.type === 'area') ? rng('angle', '光束角', st.angle, 10, 80, 1, '°') : ''}
+    <label class="check-row" style="padding:5px 0 0;font-size:11px"><input type="checkbox" data-studio-field="shadow" data-si="${i}" ${st.shadow ? 'checked' : ''}/><span>投射阴影</span></label>
+  </div>`;
+}
+
+function envCustomHTML(sc) {
+  if (S.hdriFiles === null || S.hdriFiles === undefined) {
+    loadHdriList().then(() => { if (S.settingsOpen) renderScenePanel(); });
+  }
+  const files = S.hdriFiles || [];
+  const cur = sc.envFile || '';
+  const opts = files.length
+    ? files.map((f) => `<option value="${esc(f.name)}" ${cur === f.name ? 'selected' : ''}>${esc(f.name)} · ${(f.size / 1048576).toFixed(0)}MB</option>`).join('')
+    : `<option value="">下载文件夹里没有找到 EXR / HDR 文件</option>`;
+  const inten = Number(sc.envIntensity) || 1;
+  return `<div class="fp-subcard" style="margin-top:8px">
+    <div class="fp-row"><span class="fp-lab">环境贴图</span><div class="fp-kv" style="flex:1;justify-content:flex-end"><select class="fp-select" id="spEnvFile" style="max-width:190px;flex:1">${opts}</select><button class="fp-mini" id="spHdriRefresh" title="重新扫描下载文件夹">刷新</button></div></div>
+    <div class="fp-slider"><div class="slider-lab">环境亮度</div><input class="slider" type="range" data-scene-range="envIntensity" min="0.2" max="3" step="0.05" value="${inten}" style="--fill:${((inten - 0.2) / 2.8) * 100}%"/><div class="fp-val" data-scene-val="envIntensity">${inten.toFixed(2)}×</div></div>
+    <p class="fp-note" style="margin-top:4px">读取自系统「下载」文件夹（${esc((S.hdriDir || 'Downloads'))}）；首次选择时会用 Blender 生成 2K 预览并缓存，导出 Blender 工程时直接引用原始 EXR 作为世界环境。</p>
+  </div>`;
+}
+
+function animSlotsHTML() {
+  const slots = S.animSlots || [];
+  const anims = S.availableAnims || [];
+  if (!slots.length) return `<p class="fp-note" style="margin:4px 0">还没有槽位：点击「＋ 添加槽位」开始组合动画。</p>`;
+  return slots.map((sl, i) => {
+    const key = 'slot:' + sl.id;
+    const playing = S.viewer && S.viewer.layerPlaying ? S.viewer.layerPlaying(key) : false;
+    const opts = ['<option value="">选择动画…</option>', ...anims.map((a) => `<option value="${esc(a.id)}" ${sl.animId === a.id ? 'selected' : ''}>${esc(a.label)}${a.group === 'common' ? ' · 通用' : ''}</option>`)].join('');
+    return `<div class="slot-anim-row" data-slot-row="${esc(sl.id)}">
+      <div class="slot-anim-idx">${i + 1}</div>
+      <select class="fp-select slot-anim-sel" data-slot-anim="${esc(sl.id)}">${opts}</select>
+      <label class="fp-mini" style="padding:0 6px;gap:3px" title="倒放该槽位动画"><input type="checkbox" data-slot-rev="${esc(sl.id)}" ${sl.reverse ? 'checked' : ''}/>倒放</label>
+      <button class="fp-mini ${playing ? 'active' : ''}" data-slot-play="${esc(sl.id)}" ${sl.animId ? '' : 'disabled'} title="${playing ? '停止这个槽位' : '单独播放这个槽位（可与其它槽位叠加）'}">${playing ? '■' : '▶'}</button>
+      <button class="fp-mini danger" data-slot-remove="${esc(sl.id)}" title="移除槽位">✕</button>
+    </div>`;
+  }).join('');
+}
+
+function renderScenePanel() {
+  const el = $('#scenePanel');
+  if (!el || !S.manifest || !S.cfg) return;
+  ensureAllCfg();
+  const keep = el.scrollTop;
+  const sc = S.scene, lc = S.cfg.lights, ug = S.cfg.underglow, ex = S.cfg.exhaust;
+  const info = lightFixtureInfo(S.cfg);
+  const ls = sc.lights;
+  const doorL = doorAnimFor('L'), doorR = doorAnimFor('R');
+  const animList = S.availableAnims || [];
+  const animOpts = ['<option value="">静态预览（不播放）</option>', ...animList.map((a) => `<option value="${esc(a.id)}" ${S.currentAnimId === a.id ? 'selected' : ''}>${esc(a.label)} · ${a.frames} 帧</option>`)].join('');
+  const exhaustReady = info.exhaust.ready;
+  const ugReady = !!(ug.installed && info.underglow.ready && Object.values(ug.zones || {}).some(Boolean));
+  const lightBtn = (key, label, on, sub, color) => {
+    const dis = key === 'underglow' && !ug.installed;
+    return `<button class="fp-mini ${on ? 'active' : ''}" data-light-toggle="${key}" title="${esc(label)}${dis ? '（未安装）' : ''}"><span class="fp-emoji" style="background:${esc(color)};border-color:rgba(255,255,255,.45)"></span>${label}${on ? ' 开' : ' 关'}</button>`;
+  };
+  const doorBtn = (side, anim) => {
+    const open = !!S.doors[side];
+    const ok = !!anim && S.manifest.fixtures != null;
+    return `<button class="fp-mini ${open ? 'active' : ''}" data-door-side="${side}" data-door-act="${open ? 'close' : 'open'}" ${anim ? '' : 'disabled title="该车没有可用的车门动画"'}>${LIGHT_NAMES_DOOR[side]}：${open ? '关闭' : '打开'}</button>`;
+  };
+  const envs = [['dark', '暗棚'], ['dawn', '清晨'], ['day', '白昼'], ['dusk', '傍晚'], ['midnight', '午夜']];
+  const steer = Math.round((Number(S.cfg.steer.angle) || 0) * 10) / 10;
+  const accentPresets = ['#ff5b1f', '#ffcb3d', '#55e6a5', '#4f8fd6', '#b06bff', '#ff4f8b'];
+  const presetList = (S.scenePresets || []).map((p, i) => `<div class="fp-preset"><b>${esc(p.name)}</b><div class="fp-kv"><button class="fp-mini" data-scene-preset-load="${i}">载入</button><button class="fp-mini danger" data-scene-preset-del="${i}">✕</button></div></div>`).join('') || '<p class="fp-note">还没有保存的场景预设。</p>';
+  el.innerHTML = `
+    <div class="fp-head"><div class="fp-title">场景与设置<small>SCENE &amp; LIGHTING</small></div><button class="fp-close" id="scenePanelClose" title="关闭">✕</button></div>
+
+    <div class="fp-sec">
+      <div class="fp-sec-head"><div class="fp-sec-title"><span>01</span>车灯控制</div><div class="fp-kv"><span class="fp-tag">默认关闭</span><button class="fp-mini ghost" data-light-all="off">全关</button></div></div>
+      <div class="fp-grid3">
+        ${lightBtn('head', '头灯', ls.head, '', lc.head.color)}
+        ${lightBtn('tail', '尾灯', ls.tail, '', lc.tail.color)}
+        ${lightBtn('reverse', '倒车灯', ls.reverse, '', lc.reverse.color)}
+        ${lightBtn('interior', '内饰灯', ls.interior, '', lc.interior.color)}
+        ${lightBtn('underglow', '底盘灯', ls.underglow, '', ug.color)}
+      </div>
+      <p class="fp-note">头灯按 <code>TEX_Light_On_D × TEX_Light_Mask.R</code> 点亮并投射光束；尾灯 <code>.G</code> 自发光；倒车灯 <code>.B</code>；内饰灯复用 <code>TEX_Details_INT_D</code>（<code>ARM.R</code> 遮罩）自然点亮。${ug.installed ? (info.underglow.source === 'missing' ? ' 底盘灯未检测到专用安装位，使用车身轮廓估算（冗余）。' : '') : ' 底盘灯尚未安装：请先到外观页「灯光 / 底盘灯 / 排气」安装。'}</p>
+    </div>
+
+    <div class="fp-sec">
+      <div class="fp-sec-head"><div class="fp-sec-title"><span>02</span>车门与动画</div><span class="fp-tag">${sc.animStopEnd !== false ? '播完即停' : '循环'}</span></div>
+      <div class="fp-grid2">${doorBtn('L', doorL)}${doorBtn('R', doorR)}</div>
+      <p class="fp-note">两侧车门分别控制：打开=正放该侧车门动画并停在末帧，关闭=倒放回起始帧；互不影响（只驱动所选侧的门骨骼）。</p>
+      <div class="fp-row" style="margin-top:9px"><select class="fp-select" id="spAnimSelect" style="flex:1">${animOpts}</select></div>
+      <div class="fp-grid4" style="margin-top:6px">
+        <button class="fp-mini" data-sp-anim="play" ${S.currentAnimId ? '' : 'disabled'}>▶ 正放</button>
+        <button class="fp-mini" data-sp-anim="reverse" ${S.currentAnimId ? '' : 'disabled'}>◀ 倒放</button>
+        <button class="fp-mini" data-sp-anim="stop">■ 停止</button>
+        <label class="fp-mini" style="gap:4px"><input type="checkbox" id="spAnimStopEnd" ${sc.animStopEnd !== false ? 'checked' : ''}/>播完即停</label>
+      </div>
+      <p class="fp-note">普通动画默认播完停在末帧（不循环）；需要循环可取消「播完即停」。倒放从末帧播回起点，同样播完即停。</p>
+      <div class="fp-subhead" style="margin-top:12px"><span>动画合成槽位</span><span class="fp-tag">可叠加 · 可按序连播</span></div>
+      <div class="slot-anim-list" id="spAnimSlots">${animSlotsHTML()}</div>
+      <div class="fp-grid4" style="margin-top:6px">
+        <button class="fp-mini" data-slot-add="1">＋ 添加槽位</button>
+        <button class="fp-mini fp-btn-primary" data-slot-seq="1" ${(S.animSlots || []).some((sl) => sl.animId) ? '' : 'disabled'}>▶ 连续播放</button>
+        <button class="fp-mini" data-slot-stop="1">■ 全部停止</button>
+        <button class="fp-mini" data-slot-reset="1" title="清空所有槽位">清空槽位</button>
+      </div>
+      <p class="fp-note">每个槽位控制一处动画（例如左车门、右车门、尾翼 / 空气刹车）。点击槽位右侧「播放」可与其他槽位同时叠加播放（各自动画只驱动自己的骨骼）；「连续播放」会按槽位从上到下的顺序，等上一段播完再自动播下一段，避免相互冲突。</p>
+    </div>
+
+    <div class="fp-sec">
+      <div class="fp-sec-head"><div class="fp-sec-title"><span>03</span>引擎与排气</div><span class="fp-tag ${exhaustReady ? 'ok' : 'warn'}">${exhaustReady ? '燃油车 · 排气就绪' : '电动车 · 无排气'}</span></div>
+      <div class="fp-grid2">
+        <button class="fp-mini ${S.engineOn ? 'active' : ''}" id="spEngineToggle" ${exhaustReady ? '' : 'disabled'}>${S.engineOn ? '关闭引擎' : '启动引擎'}</button>
+        <button class="fp-mini" id="spBackfireBtn" ${exhaustReady ? '' : 'disabled'}>回火</button>
+      </div>
+      <p class="fp-note">${exhaustReady ? `启动引擎后排气管会持续排出淡淡烟雾；回火喷出短促火焰与烟雾。颜色 <b style="color:${esc(ex.color)}">${esc(String(ex.color).toUpperCase())}</b> 在外观页可调。` : (info.sources.exhaust === 'missing' ? '未检测到排气安装位：按规则默认视为电动车，不播放烟雾与回火。可到外观页「灯光 / 底盘灯 / 排气」开启排气冗余兼容并勾选安装后手动定位。' : '当前未安装排气；可到外观页重新勾选「安装排气」。')}</p>
+    </div>
+
+    <div class="fp-sec">
+      <div class="fp-sec-head"><div class="fp-sec-title"><span>04</span>前轮转向</div><div class="fp-kv"><button class="link-btn" id="spSteerReset">回正</button><div class="fp-tag acc" data-sp-steer-val>${steer > 0 ? '+' : ''}${steer}°</div></div></div>
+      ${spSliderRow('前轮角度', 'data-sp-steer', steer, -40, 40, 1, '°')}
+      <p class="fp-note">调整前轮方向并联动方向盘骨骼旋转（约 10 倍角度）；导出时可选是否带上前轮转向角度。</p>
+    </div>
+
+    <div class="fp-sec">
+      <div class="fp-sec-head"><div class="fp-sec-title"><span>05</span>场景与棚灯</div><span class="fp-tag">${(envs.find((e) => e[0] === sc.env) || envs[0])[1]}</span></div>
+      <div class="fp-grid2">
+        <label class="fp-mini" style="justify-content:space-between;padding:0 10px;gap:6px"><span>阴影</span><input type="checkbox" id="spShadows" ${sc.shadows ? 'checked' : ''}/></label>
+        <label class="fp-mini" style="justify-content:space-between;padding:0 10px;gap:6px"><span>环境光吸收 AO</span><input type="checkbox" id="spAO" ${sc.ao ? 'checked' : ''}/></label>
+      </div>
+      <label class="fp-mini" style="justify-content:space-between;padding:0 10px;gap:6px;margin-top:6px;width:100%" title="时间性抗锯齿：轻量、低开销，静止画面更干净，移动时自动降低历史权重避免拖影"><span>TAA 抗锯齿<small style="opacity:.6;margin-left:6px">轻量时间抗锯齿</small></span><input type="checkbox" id="spTAA" ${sc.taa ? 'checked' : ''}/></label>
+      <div class="fp-slider" style="margin-top:8px"><div class="slider-lab">阴影柔和度</div><input class="slider" type="range" data-scene-range="shadowSoft" min="0" max="3" step="0.1" value="${sc.shadowSoft}" style="--fill:${((sc.shadowSoft) / 3) * 100}%"/><div class="fp-val" data-scene-val="shadowSoft">${Number(sc.shadowSoft).toFixed(1)}</div></div>
+      <div class="fp-row"><span class="fp-lab">渲染精度</span><select class="fp-select" id="spRenderScale">${[0.5, 0.75, 1, 1.5, 2].map((v) => `<option value="${v}" ${Math.abs(sc.renderScale - v) < 0.01 ? 'selected' : ''}>${v}× ${v <= 0.75 ? '省电' : v <= 1 ? '标准' : '高清'}</option>`).join('')}</select></div>
+      <div class="fp-row"><span class="fp-lab">场景外壳</span><div class="fp-grid5" style="margin-left:auto">${envs.map(([k, lbl]) => `<button class="fp-mini ${sc.env === k ? 'active' : ''}" data-env="${k}">${lbl}</button>`).join('')}<button class="fp-mini ${sc.env === 'custom' ? 'active' : ''}" data-env="custom" title="使用下载文件夹中的 EXR / HDR 环境贴图">自定义</button></div></div>
+      ${sc.env === 'custom' ? envCustomHTML(sc) : ''}
+      <div class="fp-row" style="margin-top:10px"><span class="fp-lab">棚灯（最多 3 盏）</span><div class="fp-kv"><label class="fp-mini" style="padding:0 10px;gap:5px"><input type="checkbox" id="spStudioOn" ${sc.studioOn ? 'checked' : ''}/>启用棚灯</label><button class="link-btn" id="spResetStudio">棚灯恢复默认</button></div></div>
+      ${sc.studio.map((st, i) => studioCardHTML(st, i, sc.studioOn)).join('')}
+      <p class="fp-note">每个棚灯可单独开关、选择类型（平行光 / 点光 / 聚光 / 柔光面光）、颜色、亮度、位置与朝向目标；位置与目标坐标为预览场景坐标（米）。AO 为屏幕空间环境光遮蔽（亮处减弱、透过玻璃自动抑制并略微压暗内饰）；TAA 为轻量时间抗锯齿；阴影使用柔和阴影贴图，可用「阴影柔和度」调节软硬。自定义环境会读取 <code>下载</code> 文件夹里的 EXR / HDR 等距柱状投影贴图。</p>
+    </div>
+
+    <div class="fp-sec">
+      <div class="fp-sec-head"><div class="fp-sec-title"><span>06</span>场景预设</div><button class="link-btn" id="scenePresetReset">恢复默认场景</button></div>
+      <div class="fp-row"><input class="fp-text" id="scenePresetName" placeholder="预设名称，例如 傍晚蓝调" /><button class="fp-mini fp-btn-primary" id="scenePresetSave">保存</button></div>
+      <div style="margin-top:6px">${presetList}</div>
+      <p class="fp-note">保存当前场景外壳、棚灯、阴影 / AO / 精度、播完即停与车灯开关；载入后可继续微调。</p>
+    </div>
+
+    <div class="fp-sec">
+      <div class="fp-sec-head"><div class="fp-sec-title"><span>07</span>界面主题</div><button class="link-btn" id="themeReset">恢复默认</button></div>
+      <div class="fp-row"><span class="fp-lab">明暗模式</span><div class="fp-grid2" style="margin-left:auto"><button class="fp-mini ${S.theme.mode === 'dark' ? 'active' : ''}" data-theme-mode="dark">深色</button><button class="fp-mini ${S.theme.mode === 'light' ? 'active' : ''}" data-theme-mode="light">浅色</button></div></div>
+      <div class="fp-row"><span class="fp-lab">主题色（高亮）</span><div class="fp-kv">${accentPresets.map((c) => `<button class="fp-emoji ${S.theme.accent.toLowerCase() === c ? 'on' : ''}" data-theme-accent="${c}" style="background:${c};${S.theme.accent.toLowerCase() === c ? 'box-shadow:0 0 0 2px #fff' : ''}"></button>`).join('')}<input type="color" id="themeAccentPicker" value="${S.theme.accent}" style="width:28px;height:24px;border:0;background:transparent;padding:0" /></div></div>
+    </div>`;
+  el.scrollTop = keep;
+}
+
+function applyLightToggle(kind) {
+  ensureAllCfg();
+  const ls = S.scene.lights;
+  if (kind === 'underglow') {
+    const info = lightFixtureInfo(S.cfg);
+    if (!S.cfg.underglow.installed) { toast('请先在外观页「灯光 / 底盘灯 / 排气」安装底盘灯'); return; }
+    if (!info.underglow.ready) { toast('底盘灯需要开启冗余兼容或选择至少一个发光位置'); return; }
+  }
+  ls[kind] = !ls[kind];
+  saveJson('nfs_garage_scene', S.scene);
+  S.viewer.setLightState(ls);
+  renderScenePanel();
+}
+
+function applySceneChange() {
+  saveJson('nfs_garage_scene', S.scene);
+  S.viewer.applySceneState(S.scene);
+}
+
+function renderPhotoPanel() {
+  const el = $('#photoPanel'); if (!el) return;
+  const p = S.photo || defaultPhoto();
+  const keep = el.scrollTop;
+  const rng = (key, label, lo, hi, step, unit, disp) => {
+    const val = Number(p[key]) || 0;
+    const fill = ((val - lo) / (hi - lo)) * 100;
+    return `<div class="fp-slider"><div class="slider-lab">${label}</div><input class="slider" type="range" data-photo-range="${key}" min="${lo}" max="${hi}" step="${step}" value="${val}" style="--fill:${fill}%"/><div class="fp-val" data-photo-val="${key}">${disp}</div></div>`;
+  };
+  const filters = [['none', '原图（无滤镜）'], ['film', '胶片'], ['mono', '黑白'], ['noir', '高反差黑白'], ['vintage', '复古'], ['cool', '冷调'], ['warm', '暖调'], ['cyber', '赛博'], ['vivid', '鲜艳']];
+  const resList = ['1280x720', '1920x1080', '2560x1440', '3840x2160', '1080x1080', '1440x1440'];
+  if (!resList.includes(p.resolution)) resList.push(p.resolution);
+  el.innerHTML = `
+    <div class="fp-head"><div class="fp-title">拍照模式<small>PHOTO MODE</small></div><button class="fp-close" id="photoExit" title="退出拍照模式">✕</button></div>
+    <div class="fp-sec">
+      <div class="fp-sec-head"><div class="fp-sec-title"><span>01</span>调色与滤镜</div><button class="link-btn" id="photoReset">重置</button></div>
+      <div class="fp-row"><span class="fp-lab">滤镜</span><select class="fp-select" data-photo-field="filter" style="flex:1;max-width:170px">${filters.map(([k, v]) => `<option value="${k}" ${p.filter === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
+      ${rng('exposure', '曝光', -2, 2, 0.05, '', (Number(p.exposure) >= 0 ? '+' : '') + Number(p.exposure).toFixed(2))}
+      ${rng('contrast', '对比度', -1, 1, 0.02, '', (Number(p.contrast) >= 0 ? '+' : '') + Number(p.contrast).toFixed(2))}
+      ${rng('saturation', '饱和度', -1, 1, 0.02, '', (Number(p.saturation) >= 0 ? '+' : '') + Number(p.saturation).toFixed(2))}
+      ${rng('temperature', '色温', -100, 100, 1, '', Math.round(Number(p.temperature)) + '')}
+      ${rng('tint', '色调', -100, 100, 1, '', Math.round(Number(p.tint)) + '')}
+    </div>
+    <div class="fp-sec">
+      <div class="fp-sec-head"><div class="fp-sec-title"><span>02</span>镜头与景深</div><button class="link-btn" id="photoResetLens">恢复默认</button></div>
+      ${rng('aperture', '光圈（景深强度）', 0, 1, 0.01, '', (Number(p.aperture) * 100).toFixed(0) + '%')}
+      ${rng('focus', '对焦距离', 0.5, 30, 0.05, 'm', Number(p.focus || 6).toFixed(2) + ' m')}
+      <div class="fp-grid2" style="margin-top:4px"><button class="fp-mini" id="photoFocusCenter" title="对画面中心的物体自动对焦">◎ 对焦到画面中心</button><button class="fp-mini" id="photoFocusHintBtn" disabled style="opacity:.78">在画面上单击即可对焦</button></div>
+      <p class="fp-note" style="margin-top:5px">景深由真实深度缓冲计算：只有偏离对焦距离的物体才会虚化，前景 / 背景过渡自然。关闭光圈（0%）即为全清晰。</p>
+      ${rng('vignette', '暗角', 0, 1, 0.01, '', (Number(p.vignette) * 100).toFixed(0) + '%')}
+      ${rng('sharpen', '锐度', 0, 2.5, 0.05, '', Number(p.sharpen).toFixed(2))}
+      ${rng('fov', '焦距（视角）', 12, 100, 1, '°', Math.round(p.fov || 34) + '°')}
+    </div>
+    <div class="fp-sec">
+      <div class="fp-sec-head"><div class="fp-sec-title"><span>03</span>输出设置</div><button class="link-btn" id="photoResetOut">恢复默认</button></div>
+      <div class="fp-row"><span class="fp-lab">分辨率</span><select class="fp-select" data-photo-field="resolution">${resList.map((r) => `<option value="${r}" ${p.resolution === r ? 'selected' : ''}>${r.split('x')[0]} × ${r.split('x')[1]}</option>`).join('')}</select></div>
+      <div class="fp-row"><span class="fp-lab">文件格式</span><select class="fp-select" data-photo-field="format"><option value="png" ${p.format === 'png' ? 'selected' : ''}>PNG（无损）</option><option value="jpeg" ${p.format === 'jpeg' ? 'selected' : ''}>JPEG</option><option value="webp" ${p.format === 'webp' ? 'selected' : ''}>WebP</option></select></div>
+      <div class="fp-row"><span class="fp-lab">图像质量</span><input type="range" class="slider" data-photo-range="quality" min="0.4" max="1" step="0.02" value="${p.quality}" style="flex:1;--fill:${((p.quality - 0.4) / 0.6) * 100}%"/></div>
+      <div class="fp-grid2" style="margin-top:9px"><button class="fp-mini fp-btn-primary" id="photoCapture" style="height:34px">拍照并下载</button><button class="fp-mini" id="photoExit2" style="height:34px">退出拍照</button></div>
+      <p class="fp-note">WASD 移动 · Q/E 升降（Shift 加速）· 左键拖动旋转场景 · 右键拖动旋转镜头 · 左键单击画面对焦 · 滚轮调整视角。照片以所选分辨率离屏渲染，应用当前景深（光圈 + 对焦距离）/ 调色 / 滤镜 / 暗角 / 锐度后直接下载。</p>
+    </div>`;
+  el.scrollTop = keep;
+}
+
+function photoCssFilter(p) {
+  if (!p) return 'none';
+  let exp = 1 + (Number(p.exposure) || 0) * 0.4;
+  let con = 1 + (Number(p.contrast) || 0);
+  let sat = 1 + (Number(p.saturation) || 0);
+  let sepia = 0, gray = 0, hue = 0, blur = 0;  // aperture is handled as depth-of-field in the post shader
+  switch (p.filter) {
+    case 'film': con *= 1.08; sat *= 0.9; sepia = 0.18; break;
+    case 'mono': gray = 1; con *= 1.1; break;
+    case 'noir': gray = 1; con *= 1.38; sat *= 0.8; break;
+    case 'vintage': sepia = 0.45; con *= 0.94; exp *= 1.05; sat *= 0.85; break;
+    case 'cool': hue = -10; sat *= 0.95; con *= 1.05; break;
+    case 'warm': sepia = 0.16; sat *= 1.12; exp *= 1.03; break;
+    case 'cyber': sat *= 1.35; con *= 1.14; hue = 6; break;
+    case 'vivid': sat *= 1.45; con *= 1.1; break;
+  }
+  const f = [];
+  if (Math.abs(exp - 1) > 0.001) f.push(`brightness(${exp.toFixed(3)})`);
+  if (Math.abs(con - 1) > 0.001) f.push(`contrast(${con.toFixed(3)})`);
+  if (Math.abs(sat - 1) > 0.001) f.push(`saturate(${Math.max(0, sat).toFixed(3)})`);
+  if (sepia > 0) f.push(`sepia(${sepia})`);
+  if (gray > 0) f.push(`grayscale(${gray})`);
+  if (hue) f.push(`hue-rotate(${hue}deg)`);
+  if (blur > 0.01) f.push(`blur(${blur.toFixed(2)}px)`);
+  return f.length ? f.join(' ') : 'none';
+}
+
+function photoDisp(key, v) {
+  if (key === 'exposure') return (Number(v) >= 0 ? '+' : '') + Number(v).toFixed(2);
+  if (key === 'contrast' || key === 'saturation') return (Number(v) >= 0 ? '+' : '') + Number(v).toFixed(2);
+  if (key === 'temperature' || key === 'tint') return String(Math.round(Number(v)));
+  if (key === 'aperture' || key === 'vignette') return (Number(v) * 100).toFixed(0) + '%';
+  if (key === 'sharpen') return Number(v).toFixed(2);
+  if (key === 'focus') return Number(v).toFixed(2) + ' m';
+  if (key === 'fov') return Math.round(Number(v)) + '°';
+  if (key === 'quality') return Math.round(Number(v) * 100) + '%';
+  return String(v);
+}
+
+function syncPhotoUI() {
+  if (!S.viewer || !S.photo) return;
+  const fov = S.viewer.photo && S.viewer.photo.active ? S.viewer.photo.fov : (Number(S.photo.fov) || 34);
+  S.photo.fov = Math.round(fov);
+  const fr = document.querySelector('[data-photo-range="fov"]');
+  if (fr) { fr.value = S.photo.fov; fr.style.setProperty('--fill', (((S.photo.fov - 12) / 88) * 100) + '%'); }
+  const fv = document.querySelector('[data-photo-val="fov"]'); if (fv) fv.textContent = S.photo.fov + '°';
+  const focus = Math.max(0.5, Math.min(30, Number(S.photo.focus) || 6));
+  S.photo.focus = focus;
+  if (S.viewer.photo) S.viewer.photo.focus = focus;
+  const fr2 = document.querySelector('[data-photo-range="focus"]');
+  if (fr2) { fr2.value = focus; fr2.style.setProperty('--fill', (((focus - 0.5) / 29.5) * 100) + '%'); }
+  const fv2 = document.querySelector('[data-photo-val="focus"]'); if (fv2) fv2.textContent = focus.toFixed(2) + ' m';
+  const ap = document.querySelector('[data-photo-range="aperture"]');
+  if (ap) { ap.value = S.photo.aperture; ap.style.setProperty('--fill', (Number(S.photo.aperture) * 100) + '%'); }
+  const av = document.querySelector('[data-photo-val="aperture"]'); if (av) av.textContent = (Number(S.photo.aperture) * 100).toFixed(0) + '%';
+}
+
+function enterPhotoMode() {
+  if (!S.viewer || !S.manifest) return;
+  closeScenePanel();
+  renderPhotoPanel();
+  S.photoMode = true;
+  S.viewer.enterPhoto();
+  syncPhotoUI();
+}
+
+function exitPhotoMode() {
+  if (!S.viewer) return;
+  S.viewer.exitPhoto();
+  S.photoMode = false;
+  savePhotoState();
+}
+
+function closeScenePanel() {
+  S.settingsOpen = false;
+  const sp = $('#scenePanel'); if (sp) sp.hidden = true;
+  const btn = $('#btnSceneSettings'); if (btn) btn.classList.remove('active');
+}
+
+function openScenePanel() {
+  if (!S.manifest || !S.cfg) return;
+  if (S.photoMode) exitPhotoMode();
+  S.settingsOpen = true;
+  const sp = $('#scenePanel'); if (sp) sp.hidden = false;
+  const btn = $('#btnSceneSettings'); if (btn) btn.classList.add('active');
+  renderScenePanel();
+}
+
+function toggleScenePanel() { if (S.settingsOpen) closeScenePanel(); else openScenePanel(); }
+
+function saveScenePreset() {
+  const inp = $('#scenePresetName');
+  const name = ((inp && inp.value) || '').trim() || `场景 ${new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`;
+  S.scenePresets = S.scenePresets || [];
+  S.scenePresets.unshift({ name, scene: clone(S.scene) });
+  S.scenePresets = S.scenePresets.slice(0, 20);
+  saveJson('nfs_garage_scene_presets', S.scenePresets);
+  renderScenePanel();
+  toast(`场景预设「${name}」已保存`, 'ok');
+}
+
+function loadScenePreset(i) {
+  const p = (S.scenePresets || [])[i];
+  if (!p || !p.scene) return;
+  S.scene = normSceneState(clone(p.scene));
+  if (!Array.isArray(S.scene.studio) || !S.scene.studio.length) S.scene.studio = defaultScene().studio;
+  saveJson('nfs_garage_scene', S.scene);
+  S.viewer.applySceneState(S.scene);
+  S.viewer.setLightState(S.scene.lights);
+  if (S.engineOn && !lightFixtureInfo(S.cfg).exhaust.ready) { S.engineOn = false; S.viewer.setEngine(false); }
+  renderScenePanel();
+  toast(`已载入场景预设「${p.name}」`, 'ok');
+}
+
+function bindScenePanelEvents() {
+  const panel = $('#scenePanel'); if (!panel) return;
+  panel.addEventListener('click', async (e) => {
+    const t = e.target;
+    if (t.closest('#scenePanelClose')) { closeScenePanel(); return; }
+    if (t.closest('#spSteerReset')) {
+      ensureAllCfg(); S.cfg.steer.angle = 0; S.presetId = null;
+      S.viewer.setSteer(0); renderScenePanel(); updateMeta(); return;
+    }
+    // ---- animation slots ----
+    if (t.closest('[data-slot-add]')) { S.animSlots.push(newAnimSlot()); saveAnimSlots(); renderScenePanel(); return; }
+    if (t.closest('[data-slot-reset]')) { if (S.viewer) S.viewer.stopSequence(); S.animSlots = [newAnimSlot()]; saveAnimSlots(); renderScenePanel(); return; }
+    const slotRem = t.closest('[data-slot-remove]');
+    if (slotRem) {
+      const uid = slotRem.dataset.slotRemove;
+      if (S.viewer) S.viewer.stopLayer('slot:' + uid);
+      S.animSlots = S.animSlots.filter((x) => x.id !== uid);
+      if (!S.animSlots.length) S.animSlots = [newAnimSlot()];
+      saveAnimSlots(); renderScenePanel(); return;
+    }
+    const slotPlay = t.closest('[data-slot-play]');
+    if (slotPlay) {
+      const uid = slotPlay.dataset.slotPlay;
+      const sl = S.animSlots.find((x) => x.id === uid);
+      if (!sl) return;
+      const key = 'slot:' + uid;
+      if (S.viewer.layerPlaying(key)) { S.viewer.stopLayer(key); return; }
+      const anim = (S.availableAnims || []).find((a) => a.id === sl.animId);
+      if (!anim) { toast('请先为该槽位选择一段动画', 'err'); return; }
+      await S.viewer.playLayer(anim, { key, reverse: !!sl.reverse, loop: false, stopPrimary: true });
+      renderScenePanel(); return;
+    }
+    if (t.closest('[data-slot-stop]')) { if (S.viewer) S.viewer.clearLayers(); renderScenePanel(); return; }
+    if (t.closest('[data-slot-seq]')) {
+      const steps = [];
+      for (const sl of (S.animSlots || [])) {
+        if (!sl.animId) continue;
+        const anim = (S.availableAnims || []).find((a) => a.id === sl.animId);
+        if (anim) steps.push({ anim, reverse: !!sl.reverse });
+      }
+      if (!steps.length) { toast('请先为至少一个槽位选择动画', 'err'); return; }
+      toast(`开始按槽位顺序连续播放 ${steps.length} 个动画…`, 'ok');
+      S.viewer.playSlotSequence(steps);
+      return;
+    }
+    // ---- studio / theme / env resets ----
+    if (t.closest('#themeReset')) {
+      S.theme = { mode: 'dark', accent: '#ff5b1f' }; applyTheme();
+      if (S.viewer && S.viewer.accentRing) S.viewer.accentRing.color.set(S.theme.accent);
+      renderScenePanel(); return;
+    }
+    if (t.closest('#spResetStudio')) {
+      S.scene.studio = clone(defaultScene().studio); S.scene.studioOn = true;
+      applySceneChange(); renderScenePanel(); toast('棚灯已恢复默认'); return;
+    }
+    const stReset = t.closest('[data-studio-reset]');
+    if (stReset) {
+      const i = Number(stReset.dataset.studioReset);
+      S.scene.studio[i] = clone(defaultScene().studio[i]);
+      applySceneChange(); renderScenePanel(); return;
+    }
+    if (t.closest('#spHdriRefresh')) {
+      await loadHdriList(true);
+      renderScenePanel(); toast(`下载文件夹中找到 ${ (S.hdriFiles || []).length } 个环境贴图`, 'ok'); return;
+    }
+    if (t.closest('[data-light-all="off"]')) {
+      S.scene.lights = { head: false, tail: false, reverse: false, interior: false, underglow: false };
+      saveJson('nfs_garage_scene', S.scene);
+      S.viewer.setLightState(S.scene.lights);
+      renderScenePanel(); return;
+    }
+    const lt = t.closest('[data-light-toggle]');
+    if (lt) { applyLightToggle(lt.dataset.lightToggle); return; }
+    const door = t.closest('[data-door-side]');
+    if (door) {
+      const side = door.dataset.doorSide, open = door.dataset.doorAct === 'open';
+      const anim = doorAnimFor(side);
+      if (!anim) { toast('该车没有可用的车门动画', 'err'); return; }
+      S.currentAnimId = anim.id;
+      const sel = $('#animSelect'); if (sel) sel.value = anim.id;
+      updateAnimTuneUI();
+      const ok = await S.viewer.playDoor(anim, side, open, 1.0);
+      if (ok) {
+        S.doors[side] = open;
+        const cb = $('#animLoop'); if (cb) cb.checked = !(S.scene.animStopEnd !== false);
+        renderScenePanel(); updateAnimUI(S.viewer.animInfo());
+      }
+      return;
+    }
+    const spAnim = t.closest('[data-sp-anim]');
+    if (spAnim) {
+      const act = spAnim.dataset.spAnim;
+      if (act === 'stop') {
+        S.viewer.stopAnimation(); S.doors = { L: false, R: false }; S.engineOn = S.engineOn;
+        renderScenePanel(); return;
+      }
+      const sel = $('#spAnimSelect');
+      const id = sel ? sel.value : S.currentAnimId;
+      const anim = (S.availableAnims || []).find((a) => a.id === id);
+      if (!anim) { toast('请先选择一段动画'); return; }
+      S.currentAnimId = anim.id;
+      const loop = S.scene.animStopEnd === false;
+      const ok = await S.viewer.playAnimation(anim, true, { reverse: act === 'reverse', loop });
+      if (ok) {
+        S.doors = { L: false, R: false };
+        const barSel = $('#animSelect'); if (barSel && barSel.value !== anim.id) barSel.value = anim.id;
+        const cb = $('#animLoop'); if (cb) cb.checked = loop;
+        updateAnimTuneUI(); renderScenePanel();
+      }
+      return;
+    }
+    if (t.closest('#spEngineToggle')) {
+      const on = !S.engineOn;
+      const ok = S.viewer.setEngine(on);
+      if (!ok) { toast('当前没有可用排气，无法启动引擎烟雾（电动车模式）', 'err'); return; }
+      S.engineOn = on;
+      renderScenePanel(); return;
+    }
+    if (t.closest('#spBackfireBtn')) {
+      const ok = S.viewer.triggerBackfire();
+      if (!ok) toast('当前没有可用排气，无法回火（电动车模式）', 'err');
+      else toast('回火！', 'ok');
+      return;
+    }
+    const env = t.closest('[data-env]');
+    if (env) {
+      S.scene.env = env.dataset.env;
+      if (S.scene.env === 'custom') {
+        await loadHdriList();
+        if (!S.scene.envFile && S.hdriFiles && S.hdriFiles.length) S.scene.envFile = S.hdriFiles[0].name;
+        if (!S.scene.envFile) toast('下载文件夹里没有找到 EXR / HDR 环境贴图', 'err');
+      }
+      applySceneChange(); renderScenePanel(); return;
+    }
+    if (t.closest('#scenePresetSave')) { saveScenePreset(); return; }
+    const pload = t.closest('[data-scene-preset-load]');
+    if (pload) { loadScenePreset(Number(pload.dataset.scenePresetLoad)); return; }
+    const pdel = t.closest('[data-scene-preset-del]');
+    if (pdel) {
+      S.scenePresets.splice(Number(pdel.dataset.scenePresetDel), 1);
+      saveJson('nfs_garage_scene_presets', S.scenePresets); renderScenePanel(); return;
+    }
+    if (t.closest('#scenePresetReset')) {
+      S.scene = defaultScene();
+      S.scene.lights = { head: false, tail: false, reverse: false, interior: false, underglow: false };
+      S.engineOn = false; if (S.viewer) S.viewer.setEngine(false);
+      applySceneChange(); S.viewer.setLightState(S.scene.lights);
+      renderScenePanel(); toast('已恢复默认场景'); return;
+    }
+    const tm = t.closest('[data-theme-mode]');
+    if (tm) { S.theme.mode = tm.dataset.themeMode === 'light' ? 'light' : 'dark'; applyTheme(); if (S.viewer) S.viewer.accentRing.color.set(S.theme.accent); renderScenePanel(); return; }
+    const ta = t.closest('[data-theme-accent]');
+    if (ta) { S.theme.accent = ta.dataset.themeAccent; applyTheme(); if (S.viewer) S.viewer.accentRing.color.set(S.theme.accent); renderScenePanel(); return; }
+    if (t.closest('[data-open-parts-tab]')) { closeScenePanel(); S.tab = 'parts'; renderPanel(); return; }
+  });
+  panel.addEventListener('input', (e) => {
+    const t = e.target;
+    if (t.dataset && t.dataset.sceneRange) {
+      const key = t.dataset.sceneRange; const v = parseFloat(t.value);
+      S.scene[key] = v;
+      t.style.setProperty('--fill', ((v - Number(t.min)) / (Number(t.max) - Number(t.min)) * 100) + '%');
+      const out = panel.querySelector(`[data-scene-val="${key}"]`);
+      if (out) out.textContent = key === 'envIntensity' ? `${v.toFixed(2)}×` : v.toFixed(1);
+      clearTimeout(S._sceneApplyTimer);
+      S._sceneApplyTimer = setTimeout(() => { applySceneChange(); }, 50);
+      return;
+    }
+    if (t.matches && t.matches('[data-sp-steer]')) {
+      const v = Math.max(-40, Math.min(40, Math.round(parseFloat(t.value) || 0)));
+      ensureAllCfg(); S.cfg.steer.angle = v; S.presetId = null;
+      t.style.setProperty('--fill', ((v + 40) / 80 * 100) + '%');
+      const row = t.closest('.fp-slider'); const val = row ? row.querySelector('[data-sp-val]') : null; if (val) val.textContent = `${v > 0 ? '+' : ''}${v}°`;
+      const tag = document.querySelector('[data-sp-steer-val]'); if (tag) tag.textContent = `${v > 0 ? '+' : ''}${v}°`;
+      S.viewer.setSteer(v);
+      updateMeta();
+      return;
+    }
+    if (t.matches && t.matches('[data-studio-range]')) {
+      const i = Number(t.dataset.si), field = t.dataset.studioRange, v = parseFloat(t.value);
+      const st = S.scene.studio[i]; if (!st) return;
+      if (field === 'pos' || field === 'target') st[field][Number(t.dataset.axis)] = v; else st[field] = v;
+      t.style.setProperty('--fill', ((v - Number(t.min)) / (Number(t.max) - Number(t.min)) * 100) + '%');
+      const row = t.closest('.fp-slider'); const out = row ? row.querySelector('[data-sp-val]') : null;
+      if (out) out.textContent = field === 'intensity' ? `${v.toFixed(2)}×` : field === 'angle' ? `${Math.round(v)}°` : `${v.toFixed(1)}`;
+      S.viewer.applySceneState(S.scene);
+      saveJson('nfs_garage_scene', S.scene);
+      return;
+    }
+    if (t.dataset && t.dataset.studioColor !== undefined) {
+      const i = Number(t.dataset.studioColor); S.scene.studio[i].color = hexOr(t.value, '#ffffff');
+      S.viewer.applySceneState(S.scene); saveJson('nfs_garage_scene', S.scene);
+      return;
+    }
+    if (t.id === 'themeAccentPicker') {
+      S.theme.accent = hexOr(t.value, '#ff5b1f'); applyTheme();
+      if (S.viewer) S.viewer.accentRing.color.set(S.theme.accent);
+      return;
+    }
+  });
+  panel.addEventListener('change', (e) => {
+    const t = e.target;
+    if (t.id === 'spAnimSelect') {
+      S.currentAnimId = t.value;
+      const barSel = $('#animSelect'); if (barSel) barSel.value = t.value;
+      updateAnimTuneUI();
+      if (!t.value) { S.viewer.stopAnimation(); S.doors = { L: false, R: false }; renderScenePanel(); return; }
+      const anim = (S.availableAnims || []).find((a) => a.id === t.value);
+      if (anim) S.viewer.playAnimation(anim, true, { loop: S.scene.animStopEnd === false });
+      renderScenePanel(); return;
+    }
+    if (t.id === 'spAnimStopEnd') {
+      S.scene.animStopEnd = !!t.checked; saveJson('nfs_garage_scene', S.scene);
+      if (S.viewer.anim) S.viewer.anim.loop = !t.checked;
+      const cb = $('#animLoop'); if (cb) cb.checked = !t.checked;
+      renderScenePanel(); return;
+    }
+    if (t.id === 'spShadows') { S.scene.shadows = !!t.checked; applySceneChange(); return; }
+    if (t.id === 'spAO') { S.scene.ao = !!t.checked; applySceneChange(); return; }
+    if (t.id === 'spTAA') { S.scene.taa = !!t.checked; applySceneChange(); return; }
+    if (t.id === 'spEnvFile') { S.scene.envFile = t.value; S.scene.env = 'custom'; applySceneChange(); return; }
+    if (t.dataset && t.dataset.slotAnim !== undefined) {
+      const sl = (S.animSlots || []).find((x) => x.id === t.dataset.slotAnim);
+      if (sl) { sl.animId = t.value; saveAnimSlots(); renderScenePanel(); }
+      return;
+    }
+    if (t.dataset && t.dataset.slotRev !== undefined) {
+      const sl = (S.animSlots || []).find((x) => x.id === t.dataset.slotRev);
+      if (sl) { sl.reverse = !!t.checked; saveAnimSlots(); if (S.viewer) S.viewer.stopLayer('slot:' + sl.id); renderScenePanel(); }
+      return;
+    }
+    if (t.id === 'spRenderScale') { S.scene.renderScale = Math.max(0.5, Math.min(2, parseFloat(t.value) || 1)); applySceneChange(); return; }
+    if (t.id === 'spStudioOn') { S.scene.studioOn = !!t.checked; applySceneChange(); renderScenePanel(); return; }
+    if (t.dataset && t.dataset.studioField) {
+      const i = Number(t.dataset.si), f = t.dataset.studioField;
+      const st = S.scene.studio[i]; if (!st) return;
+      if (f === 'enabled' || f === 'shadow') st[f] = !!t.checked;
+      else if (f === 'type' && STUDIO_TYPES[t.value]) st.type = t.value;
+      applySceneChange();
+      if (f === 'type' || f === 'enabled') renderScenePanel();
+      return;
+    }
+    if (t.id === 'themeAccentPicker') { S.theme.accent = hexOr(t.value, '#ff5b1f'); applyTheme(); if (S.viewer) S.viewer.accentRing.color.set(S.theme.accent); renderScenePanel(); return; }
+  });
+}
+
+function bindPhotoPanelEvents() {
+  const panel = $('#photoPanel'); if (!panel) return;
+  panel.addEventListener('click', (e) => {
+    const t = e.target;
+    if (t.closest('#photoExit') || t.closest('#photoExit2')) { exitPhotoMode(); return; }
+    if (t.closest('#photoCapture')) { S.viewer.capturePhoto(); return; }
+    if (t.closest('#photoReset')) {
+      const fov = S.photo.fov; S.photo = defaultPhoto(); S.photo.fov = fov || 34; savePhotoState();
+      renderPhotoPanel(); S.viewer.applyPhotoLive(); return;
+    }
+    if (t.closest('#photoResetLens')) {
+      const d = defaultPhoto();
+      S.photo.aperture = d.aperture; S.photo.focus = d.focus; S.photo.vignette = d.vignette; S.photo.sharpen = d.sharpen; S.photo.fov = d.fov;
+      if (S.viewer.photo.active) { S.viewer.photo.fov = d.fov; S.viewer.photo.focus = d.focus; S.viewer.camera.fov = d.fov; S.viewer.camera.updateProjectionMatrix(); }
+      savePhotoState(); renderPhotoPanel(); S.viewer.applyPhotoLive(); return;
+    }
+    if (t.closest('#photoResetOut')) {
+      const d = defaultPhoto(); S.photo.resolution = d.resolution; S.photo.format = d.format; S.photo.quality = d.quality;
+      savePhotoState(); renderPhotoPanel(); return;
+    }
+    if (t.closest('#photoFocusCenter')) {
+      const rect = S.viewer.canvas.getBoundingClientRect();
+      S.viewer._photoFocusAt(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      return;
+    }
+  });
+  panel.addEventListener('input', (e) => {
+    const t = e.target;
+    if (t.dataset && t.dataset.photoRange) {
+      const key = t.dataset.photoRange; const v = parseFloat(t.value);
+      S.photo[key] = v;
+      t.style.setProperty('--fill', ((v - Number(t.min)) / (Number(t.max) - Number(t.min)) * 100) + '%');
+      const out = panel.querySelector(`[data-photo-val="${key}"]`); if (out) out.textContent = photoDisp(key, v);
+      if (key === 'fov' && S.viewer.photo.active) {
+        S.viewer.photo.fov = v; S.viewer.camera.fov = v; S.viewer.camera.updateProjectionMatrix();
+      }
+      if (key === 'focus') { S.viewer.photo.focus = v; }
+      savePhotoState();
+      S.viewer.applyPhotoLive();
+      return;
+    }
+  });
+  panel.addEventListener('change', (e) => {
+    const t = e.target;
+    if (t.dataset && t.dataset.photoField) {
+      S.photo[t.dataset.photoField] = t.value;
+      savePhotoState();
+      S.viewer.applyPhotoLive();
+      if (t.dataset.photoField === 'format') renderPhotoPanel();
+    }
   });
 }
 
@@ -3317,9 +6402,19 @@ function bindEvents() {
   });
 
   $('#btnExport').addEventListener('click', openExportModal);
+  const btnScene = $('#btnSceneSettings'); if (btnScene) btnScene.addEventListener('click', toggleScenePanel);
+  const btnPhoto = $('#btnPhotoMode'); if (btnPhoto) btnPhoto.addEventListener('click', enterPhotoMode);
+  bindScenePanelEvents();
+  bindPhotoPanelEvents();
   $('#modalClose').addEventListener('click', closeExportModal);
   $('#modalBackdrop').addEventListener('mousedown', (e) => { if (e.target.id === 'modalBackdrop') closeExportModal(); });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('#modalBackdrop').hidden) closeExportModal(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (!$('#modalBackdrop').hidden) closeExportModal();
+      else if (S.photoMode) exitPhotoMode();
+      else if (S.settingsOpen) closeScenePanel();
+    }
+  });
 
   $$('.view-btn[data-view]').forEach((b) => b.addEventListener('click', () => {
     $$('.view-btn[data-view]').forEach((x) => x.classList.remove('active'));
@@ -3340,7 +6435,12 @@ function bindEvents() {
 
 async function init() {
   window.__garage = S;
+  initUiState();
   S.viewer = new Viewer($('#gl'));
+  S.syncPhotoUI = syncPhotoUI;
+  S.viewer.onSlotsChange = () => { if (S.settingsOpen) renderScenePanel(); };
+  S.viewer.applySceneState(S.scene);
+  S.viewer.setLightState(S.scene.lights);
   bindEvents();
   bindAnimEvents();
   setLoading(true, '正在读取车库索引…');
