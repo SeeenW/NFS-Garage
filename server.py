@@ -1311,7 +1311,7 @@ def build_plan(m, cfg, options, job_id, label):
                 try:
                     tex_files["emissive"] = derive_light_emit(str(ws), str(TEX_CACHE), on_rel, mask_rel, st,
                                                               light_cols, maxsize=1024)
-                    spec["emissiveStrength"] = 1.0
+                    spec["emissiveStrength"] = 2.4
                 except Exception:
                     spec["emissiveStrength"] = 0.0
             else:

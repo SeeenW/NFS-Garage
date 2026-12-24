@@ -143,6 +143,8 @@ function loadJson(key, fb) {
 function saveJson(key, val) { try { localStorage.setItem(key, JSON.stringify(val)); } catch (e) {} }
 
 function initUiState() {
+  try { S.panels = Object.assign({ left: false, right: false }, JSON.parse(localStorage.getItem('nfs_garage_panels') || '{}') || {}); } catch (e) { S.panels = { left: false, right: false }; }
+  S.secOpen = S.secOpen || {};
   let sc = loadJson('nfs_garage_scene', null);
   S.scene = normSceneState(sc || { env: 'dark' });
   if (!sc) S.scene.studio = defaultScene().studio;
@@ -151,6 +153,36 @@ function initUiState() {
   const th = loadJson('nfs_garage_theme', null);
   if (th && typeof th === 'object') S.theme = { mode: th.mode === 'light' ? 'light' : 'dark', accent: /^#[0-9a-fA-F]{6}$/.test(th.accent || '') ? th.accent : '#ff5b1f' };
   applyTheme();
+}
+function applyPanelDrawers(save = false) {
+  const ws = document.querySelector('.workspace'); if (!ws) return;
+  const l = !!(S.panels && S.panels.left), r = !!(S.panels && S.panels.right);
+  ws.classList.toggle('ws-collapse-left', l);
+  ws.classList.toggle('ws-collapse-right', r);
+  const se = $('#sidebarExpand'), ce = $('#configExpand');
+  if (se) se.hidden = !l;
+  if (ce) ce.hidden = !r;
+  if (save) { try { localStorage.setItem('nfs_garage_panels', JSON.stringify(S.panels)); } catch (e) {} }
+  clearTimeout(S._drawerResizeTimer);
+  S._drawerResizeTimer = setTimeout(() => { if (S.viewer && S.viewer.resize) S.viewer.resize(); }, 300);
+}
+function enhanceSections(body) {
+  if (!body) return;
+  S.secOpen = S.secOpen || {};
+  body.querySelectorAll(':scope > .section').forEach((sec, i) => {
+    const head = sec.querySelector(':scope > .section-head'); if (!head) return;
+    const titleEl = head.querySelector('.section-title');
+    const title = ((titleEl && titleEl.textContent) || ('section-' + i)).replace(/\s+/g, ' ').trim();
+    const key = `${S.tab || 'parts'}::${title}::${i}`;
+    if (!(key in S.secOpen)) S.secOpen[key] = false;
+    const open = !!S.secOpen[key];
+    sec.classList.toggle('sec-collapsed', !open);
+    let btn = head.querySelector(':scope > .sec-toggle');
+    if (!btn) { btn = document.createElement('button'); btn.type = 'button'; btn.className = 'sec-toggle'; head.appendChild(btn); }
+    btn.dataset.secToggle = key;
+    btn.title = open ? '收起该分组' : '展开该分组';
+    btn.innerHTML = `<span class="sec-toggle-ico">${open ? '▾' : '▸'}</span>${open ? '收起' : '展开'}`;
+  });
 }
 function applyTheme() {
   const { mode, accent } = S.theme;
@@ -581,8 +613,8 @@ class Viewer {
     this.postCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
     this.compMat = new THREE.ShaderMaterial({
       uniforms: {
-        tDiffuse: { value: null }, tDepth: { value: null }, tGlass: { value: null }, tHistory: { value: null }, tBeam: { value: null },
-        uBeam: { value: 0 },
+        tDiffuse: { value: null }, tDepth: { value: null }, tGlass: { value: null }, tHistory: { value: null }, tBeam: { value: null }, tBloom: { value: null },
+        uBeam: { value: 0 }, uBloom: { value: 0 },
         uTexel: { value: new THREE.Vector2(1 / 800, 1 / 500) }, uSize: { value: new THREE.Vector2(800, 500) },
         uNear: { value: 0.05 }, uFar: { value: 160 },
         uAO: { value: 1 }, uAOStrength: { value: 1.2 }, uGlass: { value: 1 },
@@ -591,8 +623,8 @@ class Viewer {
       },
       vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
       fragmentShader: [
-        'uniform sampler2D tDiffuse; uniform sampler2D tDepth; uniform sampler2D tGlass; uniform sampler2D tHistory; uniform sampler2D tBeam;',
-        'uniform float uBeam;',
+        'uniform sampler2D tDiffuse; uniform sampler2D tDepth; uniform sampler2D tGlass; uniform sampler2D tHistory; uniform sampler2D tBeam; uniform sampler2D tBloom;',
+        'uniform float uBeam; uniform float uBloom;',
         'uniform vec2 uTexel; uniform vec2 uSize; uniform float uNear; uniform float uFar;',
         'uniform float uAO; uniform float uAOStrength; uniform float uGlass; uniform float uTAA; uniform float uBlend; uniform float uHistoryOk;',
         'uniform float uAperture; uniform float uFocus;',
@@ -669,6 +701,7 @@ class Viewer {
         '    hist = clamp(hist, mn, mx);',
         '    finalCol = mix(hist, col, uBlend);',
         '  }',
+        '  if (uBloom > 0.001) { finalCol += texture2D(tBloom, uv).rgb * uBloom; }',
         '  if (uBeam > 0.001) {',
         '    vec2 bt = uTexel * 1.6;',
         '    vec3 bc = texture2D(tBeam, uv).rgb * 0.4 + texture2D(tBeam, uv + vec2(bt.x, bt.y)).rgb * 0.15 + texture2D(tBeam, uv + vec2(-bt.x, bt.y)).rgb * 0.15 + texture2D(tBeam, uv + vec2(bt.x, -bt.y)).rgb * 0.15 + texture2D(tBeam, uv + vec2(-bt.x, -bt.y)).rgb * 0.15;',
@@ -683,6 +716,35 @@ class Viewer {
       uniforms: { tDiffuse: { value: null } },
       vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
       fragmentShader: ['uniform sampler2D tDiffuse; varying vec2 vUv;', 'void main(){ gl_FragColor = vec4(texture2D(tDiffuse, vUv).rgb, 1.0);', '}'].join('\n'),
+      depthTest: false, depthWrite: false,
+    });
+    this.bloomBrightMat = new THREE.ShaderMaterial({
+      uniforms: { tDiffuse: { value: null }, uTexel: { value: new THREE.Vector2(1 / 800, 1 / 500) }, uThreshold: { value: 0.83 }, uKnee: { value: 0.17 } },
+      vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+      fragmentShader: [
+        'uniform sampler2D tDiffuse; uniform vec2 uTexel; uniform float uThreshold; uniform float uKnee; varying vec2 vUv;',
+        'void main(){',
+        '  vec2 d = uTexel * 0.75;',
+        '  vec3 c = (texture2D(tDiffuse, vUv + vec2(-d.x, -d.y)).rgb + texture2D(tDiffuse, vUv + vec2(d.x, -d.y)).rgb + texture2D(tDiffuse, vUv + vec2(-d.x, d.y)).rgb + texture2D(tDiffuse, vUv + vec2(d.x, d.y)).rgb) * 0.25;',
+        '  float l = max(c.r, max(c.g, c.b));',
+        '  float w = smoothstep(uThreshold, uThreshold + uKnee, l);',
+        '  gl_FragColor = vec4(c * w, 1.0);',
+        '}',
+      ].join('\n'),
+      depthTest: false, depthWrite: false,
+    });
+    this.bloomBlurMat = new THREE.ShaderMaterial({
+      uniforms: { tDiffuse: { value: null }, uDir: { value: new THREE.Vector2(1 / 400, 0) } },
+      vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+      fragmentShader: [
+        'uniform sampler2D tDiffuse; uniform vec2 uDir; varying vec2 vUv;',
+        'void main(){',
+        '  vec3 c = texture2D(tDiffuse, vUv).rgb * 0.227027;',
+        '  c += (texture2D(tDiffuse, vUv + uDir * 1.384615).rgb + texture2D(tDiffuse, vUv - uDir * 1.384615).rgb) * 0.316216;',
+        '  c += (texture2D(tDiffuse, vUv + uDir * 3.230769).rgb + texture2D(tDiffuse, vUv - uDir * 3.230769).rgb) * 0.070270;',
+        '  gl_FragColor = vec4(c, 1.0);',
+        '}',
+      ].join('\n'),
       depthTest: false, depthWrite: false,
     });
     this.postQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.compMat);
@@ -1032,7 +1094,7 @@ class Viewer {
     const rw = Math.max(64, Math.floor(w * dpr)), rh = Math.max(64, Math.floor(h * dpr));
     if (this.rt && this.rt.width === rw && this.rt.height === rh) return;
     const disposeRT = (t) => { if (!t) return; if (t.depthTexture) t.depthTexture.dispose(); t.dispose(); };
-    disposeRT(this.rt); disposeRT(this.glassRT); disposeRT(this.compRT[0]); disposeRT(this.compRT[1]); disposeRT(this.beamRT);
+    disposeRT(this.rt); disposeRT(this.glassRT); disposeRT(this.compRT[0]); disposeRT(this.compRT[1]); disposeRT(this.beamRT); disposeRT(this.bloomA); disposeRT(this.bloomB); disposeRT(this.glowRT);
     const dt = new THREE.DepthTexture(rw, rh);
     dt.format = THREE.DepthFormat; dt.type = THREE.UnsignedIntType;
     dt.minFilter = THREE.NearestFilter; dt.magFilter = THREE.NearestFilter;
@@ -1051,9 +1113,18 @@ class Viewer {
     const bw = Math.max(64, rw >> 1), bh = Math.max(64, rh >> 1);
     this.beamRT = new THREE.WebGLRenderTarget(bw, bh, { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, format: THREE.RGBAFormat, type: THREE.UnsignedByteType, depthBuffer: false });
     this.beamRT.texture.colorSpace = THREE.NoColorSpace;
+    const qw = Math.max(32, rw >> 2), qh = Math.max(32, rh >> 2);
+    const mkBloom = () => {
+      const t = new THREE.WebGLRenderTarget(qw, qh, { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, format: THREE.RGBAFormat, type: THREE.UnsignedByteType, depthBuffer: false });
+      t.texture.colorSpace = THREE.NoColorSpace;
+      return t;
+    };
+    this.bloomA = mkBloom(); this.bloomB = mkBloom();
+    this.glowRT = new THREE.WebGLRenderTarget(qw, qh, { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, format: THREE.RGBAFormat, type: THREE.UnsignedByteType, depthBuffer: true });
+    this.glowRT.texture.colorSpace = THREE.NoColorSpace;
     this.compIdx = 0; this._histValid = false;
     const u = this.compMat.uniforms;
-    u.tDiffuse.value = this.rt.texture; u.tDepth.value = dt; u.tGlass.value = this.glassRT.texture; u.tBeam.value = this.beamRT.texture;
+    u.tDiffuse.value = this.rt.texture; u.tDepth.value = dt; u.tGlass.value = this.glassRT.texture; u.tBeam.value = this.beamRT.texture; u.tBloom.value = this.bloomA.texture;
     u.uTexel.value.set(1 / rw, 1 / rh); u.uSize.value.set(rw, rh);
     u.uNear.value = this.camera.near; u.uFar.value = this.camera.far;
   }
@@ -1080,6 +1151,56 @@ class Viewer {
     for (const [o, v] of savedVis) o.visible = v;
   }
 
+  _glowMatFor(tex) {
+    if (!this._glowMatCache) this._glowMatCache = new Map();
+    let m = this._glowMatCache.get(tex);
+    if (!m) {
+      m = new THREE.MeshBasicMaterial({ map: tex, color: 0xffffff, toneMapped: false, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, transparent: true });
+      this._glowMatCache.set(tex, m);
+    }
+    return m;
+  }
+
+  _renderGlowMask() {
+    if (!this.glowRT) return false;
+    if (!this._glowBlack) this._glowBlack = new THREE.MeshBasicMaterial({ color: 0x000000, toneMapped: false, depthWrite: false, side: THREE.DoubleSide });
+    const car = this.carGroup;
+    const savedVis = [], savedMeshes = [];
+    let glowCount = 0;
+    for (const ch of this.scene.children) { if (ch !== car) { savedVis.push([ch, ch.visible]); ch.visible = false; } }
+    for (const fg of [this.lightGroup, this.beamGroup, this.underglowGroup, this.fxGroup, this.particleGroup]) {
+      if (!fg) continue;
+      savedVis.push([fg, fg.visible]); fg.visible = false;
+    }
+    car.traverse((o) => {
+      if (!o.isMesh) return;
+      savedMeshes.push([o, o.material]);
+      const ud = o.userData || {};
+      const isLamp = !!(ud.lightMatName || ud.interiorMatName);
+      const m = o.material;
+      if (isLamp && m && m.emissiveMap && Number(m.emissiveIntensity) > 0.05 && o.visible) {
+        o.material = this._glowMatFor(m.emissiveMap);
+        glowCount++;
+      } else {
+        o.material = this._glowBlack;
+      }
+    });
+    if (glowCount > 0) {
+      const r = this.renderer;
+      const prevBg = this.scene.background, prevColor = r.getClearColor(new THREE.Color()), prevAlpha = r.getClearAlpha();
+      this.scene.background = null;
+      r.setRenderTarget(this.glowRT);
+      r.setClearColor(0x000000, 1);
+      r.clear();
+      r.render(this.scene, this.camera);
+      r.setClearColor(prevColor, prevAlpha);
+      this.scene.background = prevBg;
+    }
+    for (const [o, m] of savedMeshes) o.material = m;
+    for (const [ch, v] of savedVis) ch.visible = v;
+    return glowCount > 0;
+  }
+
   _renderFrame(opts = {}) {
     const w = opts.width || this.stage.clientWidth || 800, h = opts.height || this.stage.clientHeight || 500;
     if (!this.rt) this._ensureRT(w, h);
@@ -1087,7 +1208,7 @@ class Viewer {
     this._ensureRT(w, h);
     const photoOn = opts.capture || this.photo.active;
     const prePhoto = (typeof S !== 'undefined' && S.photo) ? S.photo : null;
-    const taaOn = this.taaEnabled && !opts.capture && !(photoOn && prePhoto && Number(prePhoto.aperture) > 0.001);
+    const taaOn = this.taaEnabled && !opts.capture;
     // subpixel jitter for temporal AA (Halton 2,3)
     if (taaOn) {
       const j = Viewer._halton(this._taaFrame++, 2, 3);
@@ -1103,6 +1224,33 @@ class Viewer {
     // glass mask pass (uses unjittered projection for stable edge sampling)
     if (this.aoEnabled || true) this._renderGlassMask();
     if (taaOn) { this.camera.clearViewOffset(); this.camera.updateProjectionMatrix(); }
+    // lamp / interior emissive bloom: dedicated emissive mask pass (1/4 res) + separable blur (2 passes)
+    if (this.bloomA && this.bloomB) {
+      const hasGlow = this._renderGlowMask();
+      if (hasGlow) {
+        const q = this.postQuad;
+        const bx = 1 / this.bloomA.width, by = 1 / this.bloomA.height;
+        const blur = (src, dst, dx, dy) => {
+          this.bloomBlurMat.uniforms.tDiffuse.value = src.texture;
+          this.bloomBlurMat.uniforms.uDir.value.set(dx, dy);
+          q.material = this.bloomBlurMat;
+          r.setRenderTarget(dst); r.clear(); r.render(this.postScene, this.postCam);
+        };
+        blur(this.glowRT, this.bloomB, bx, 0);
+        blur(this.bloomB, this.bloomA, 0, by);
+        for (const k of [1.5, 2.2]) {
+          blur(this.bloomA, this.bloomB, bx * k, 0);
+          blur(this.bloomB, this.bloomA, 0, by * k);
+        }
+        q.material = this.compMat;
+        u.tBloom.value = this.bloomA.texture;
+        u.uBloom.value = 2.2;
+      } else {
+        u.uBloom.value = 0.0;
+      }
+    } else {
+      u.uBloom.value = 0.0;
+    }
     // volumetric beams: dedicated additive pass at half res, soft-faded against scene depth
     if (this.beamRT && this.beamGroup && this.beamGroup.children.length) {
       const prevColor = r.getClearColor(new THREE.Color()), prevAlpha = r.getClearAlpha();
@@ -1550,7 +1698,7 @@ class Viewer {
         if (url) {
           const luv = Number(uvSpec.diffuse != null ? uvSpec.diffuse : 0);
           const entry = this._tex(url, false, false, luv);
-          if (entry) { this._attachEmit(mat, entry, 1.0); }
+          if (entry) { this._attachEmit(mat, entry, 5.2); mat.color.setRGB(0.32, 0.32, 0.32); }
         }
       }
     } else if (kind === 'alpha') {
@@ -3341,13 +3489,18 @@ class Viewer {
     const prevPR = r.getPixelRatio();
     const prevSize = new THREE.Vector2(); r.getSize(prevSize);
     const prevAspect = this.camera.aspect;
-    r.setPixelRatio(1); r.setSize(W, H, false);
+    // supersampled capture for clean anti-aliasing (TAA history is off in still captures)
+    const px = W * H;
+    const ss = px <= 1920 * 1080 * 1.15 ? 2 : (px <= 2560 * 1440 * 1.15 ? 1.5 : 1.25);
+    const RW = Math.max(64, Math.round(W * ss)), RH = Math.max(64, Math.round(H * ss));
+    r.setPixelRatio(1); r.setSize(RW, RH, false);
     this.camera.aspect = W / H; this.camera.updateProjectionMatrix();
-    // full pipeline at output resolution: SSAO + depth-of-field (focus/aperture) + glass absorption
-    this._ensureRT(W, H);
-    this._renderFrame({ capture: true, width: W, height: H });
+    // full pipeline at supersampled resolution: SSAO + depth-of-field (focus/aperture) + glass absorption + bloom/beams
+    this._ensureRT(RW, RH);
+    this._renderFrame({ capture: true, width: RW, height: RH });
     const out = document.createElement('canvas'); out.width = W; out.height = H;
     const ctx = out.getContext('2d');
+    ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
     ctx.filter = (typeof photoCssFilter === 'function') ? photoCssFilter(p) : 'none';
     ctx.drawImage(r.domElement, 0, 0, W, H);
     ctx.filter = 'none';
@@ -4120,6 +4273,7 @@ function renderPanel(opts = {}) {
   else if (S.tab === 'wheels') body.innerHTML = wheelsHTML();
   else body.innerHTML = presetsHTML();
   S._panelKey = key;
+  enhanceSections(body);
   body.scrollTop = keep ? scroll : 0;
 }
 
@@ -5206,6 +5360,18 @@ function resetDims() {
 
 async function onPanelClick(e) {
   const t = e.target;
+  const secBtn = t.closest && t.closest('[data-sec-toggle]');
+  if (secBtn) {
+    const key = secBtn.dataset.secToggle;
+    S.secOpen = S.secOpen || {};
+    S.secOpen[key] = !S.secOpen[key];
+    const sec = secBtn.closest('.section');
+    const open = !!S.secOpen[key];
+    if (sec) sec.classList.toggle('sec-collapsed', !open);
+    secBtn.title = open ? '收起该分组' : '展开该分组';
+    secBtn.innerHTML = `<span class="sec-toggle-ico">${open ? '▾' : '▸'}</span>${open ? '收起' : '展开'}`;
+    return;
+  }
   if (t.closest('#resetGlassColors')) { resetGlassColors(); return; }
   if (t.closest('[data-reset-paints]')) {
     const dc = S.manifest.defaultConfig;
@@ -6676,7 +6842,7 @@ function renderPhotoPanel() {
   const resList = ['1280x720', '1920x1080', '2560x1440', '3840x2160', '1080x1080', '1440x1440'];
   if (!resList.includes(p.resolution)) resList.push(p.resolution);
   el.innerHTML = `
-    <div class="fp-head"><div class="fp-title">拍照模式<small>PHOTO MODE</small></div><button class="fp-close" id="photoExit" title="退出拍照模式">✕</button></div>
+    <div class="fp-head"><div class="fp-title">拍照模式<small>PHOTO MODE</small></div><div class="fp-head-btns"><button class="fp-close" id="photoHide" title="隐藏拍照设置，专注架设摄像机">–</button><button class="fp-close" id="photoExit" title="退出拍照模式">✕</button></div></div>
     <div class="fp-sec">
       <div class="fp-sec-head"><div class="fp-sec-title"><span>01</span>调色与滤镜</div><button class="link-btn" id="photoReset">重置</button></div>
       <div class="fp-row"><span class="fp-lab">滤镜</span><select class="fp-select" data-photo-field="filter" style="flex:1;max-width:170px">${filters.map(([k, v]) => `<option value="${k}" ${p.filter === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
@@ -6705,6 +6871,7 @@ function renderPhotoPanel() {
       <p class="fp-note">WASD 移动 · Q/E 升降（Shift 加速）· 左键拖动旋转场景 · 右键拖动旋转镜头 · 左键单击画面对焦 · 滚轮调整视角。照片以所选分辨率离屏渲染，应用当前景深（光圈 + 对焦距离）/ 调色 / 滤镜 / 暗角 / 锐度后直接下载。</p>
     </div>`;
   el.scrollTop = keep;
+  if (S.photoMode) notePhotoPanelActivity();
 }
 
 function photoCssFilter(p) {
@@ -6764,12 +6931,33 @@ function syncPhotoUI() {
   const av = document.querySelector('[data-photo-val="aperture"]'); if (av) av.textContent = (Number(S.photo.aperture) * 100).toFixed(0) + '%';
 }
 
+function setPhotoPanelVisible(show) {
+  const pn = $('#photoPanel'), rs = $('#photoRestore');
+  if (pn) pn.classList.toggle('user-hidden', !show);
+  if (rs) rs.hidden = !!show;
+  if (show) notePhotoPanelActivity();
+  else { clearTimeout(S._photoDimTimer); if (pn) pn.classList.remove('panel-dim'); }
+}
+
+function notePhotoPanelActivity() {
+  const pn = $('#photoPanel'); if (!pn) return;
+  pn.classList.remove('panel-dim');
+  clearTimeout(S._photoDimTimer);
+  if (pn.hidden || pn.classList.contains('user-hidden')) return;
+  S._photoDimTimer = setTimeout(() => {
+    const el = $('#photoPanel');
+    if (!el || el.hidden || el.classList.contains('user-hidden')) return;
+    if (!el.matches(':hover')) el.classList.add('panel-dim');
+  }, 1800);
+}
+
 function enterPhotoMode() {
   if (!S.viewer || !S.manifest) return;
   closeScenePanel();
   renderPhotoPanel();
   S.photoMode = true;
   S.viewer.enterPhoto();
+  setPhotoPanelVisible(true);
   syncPhotoUI();
 }
 
@@ -6777,6 +6965,9 @@ function exitPhotoMode() {
   if (!S.viewer) return;
   S.viewer.exitPhoto();
   S.photoMode = false;
+  clearTimeout(S._photoDimTimer);
+  const pn = $('#photoPanel'); if (pn) { pn.classList.remove('panel-dim'); pn.classList.add('user-hidden'); }
+  const rs = $('#photoRestore'); if (rs) rs.hidden = true;
   savePhotoState();
 }
 
@@ -7127,8 +7318,14 @@ function bindScenePanelEvents() {
 
 function bindPhotoPanelEvents() {
   const panel = $('#photoPanel'); if (!panel) return;
+  panel.addEventListener('mouseenter', () => notePhotoPanelActivity());
+  panel.addEventListener('mousemove', () => { if (panel.classList.contains('panel-dim') || !S._photoDimTimer) notePhotoPanelActivity(); });
+  panel.addEventListener('mouseleave', () => notePhotoPanelActivity());
+  const rs = $('#photoRestore');
+  if (rs) rs.addEventListener('click', () => setPhotoPanelVisible(true));
   panel.addEventListener('click', (e) => {
     const t = e.target;
+    if (t.closest('#photoHide')) { setPhotoPanelVisible(false); return; }
     if (t.closest('#photoExit') || t.closest('#photoExit2')) { exitPhotoMode(); return; }
     if (t.closest('#photoCapture')) { S.viewer.capturePhoto(); return; }
     if (t.closest('#photoReset')) {
@@ -7212,6 +7409,12 @@ function bindEvents() {
   });
 
   $('#btnExport').addEventListener('click', openExportModal);
+  const sCollapse = $('#sidebarCollapse'), cCollapse = $('#configCollapse'), sExpand = $('#sidebarExpand'), cExpand = $('#configExpand');
+  if (sCollapse) sCollapse.addEventListener('click', () => { S.panels.left = true; applyPanelDrawers(true); });
+  if (cCollapse) cCollapse.addEventListener('click', () => { S.panels.right = true; applyPanelDrawers(true); });
+  if (sExpand) sExpand.addEventListener('click', () => { S.panels.left = false; applyPanelDrawers(true); });
+  if (cExpand) cExpand.addEventListener('click', () => { S.panels.right = false; applyPanelDrawers(true); });
+  applyPanelDrawers(false);
   const btnScene = $('#btnSceneSettings'); if (btnScene) btnScene.addEventListener('click', toggleScenePanel);
   const btnPhoto = $('#btnPhotoMode'); if (btnPhoto) btnPhoto.addEventListener('click', enterPhotoMode);
   bindScenePanelEvents();

@@ -539,6 +539,64 @@ body.photo-mode .stage { cursor: crosshair; }
 .photo-swatch button { width: 26px; height: 26px; border-radius: 50%; border: 2px solid rgba(255, 255, 255, 0.25); }
 .photo-swatch button.active { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(var(--accent-rgb), 0.35); }
 
+/* ---------- collapsible drawers (left car list / right config panel) ---------- */
+.workspace { transition: grid-template-columns 0.26s cubic-bezier(0.4, 0, 0.2, 1); }
+.workspace.ws-collapse-left { grid-template-columns: 0px minmax(0, 1fr) 396px; }
+.workspace.ws-collapse-right { grid-template-columns: 276px minmax(0, 1fr) 0px; }
+.workspace.ws-collapse-left.ws-collapse-right { grid-template-columns: 0px minmax(0, 1fr) 0px; }
+.sidebar, .config-panel { overflow: hidden; transition: transform 0.26s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.2s ease; }
+.workspace.ws-collapse-left .sidebar { transform: translateX(-102%); opacity: 0; pointer-events: none; }
+.workspace.ws-collapse-right .config-panel { transform: translateX(102%); opacity: 0; pointer-events: none; }
+.drawer-btn {
+  flex: 0 0 auto; width: 28px; height: 28px; border-radius: 9px; border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.04); color: var(--muted); font-size: 17px; line-height: 1;
+  display: grid; place-items: center; transition: 0.15s; cursor: pointer;
+}
+.drawer-btn:hover { color: #fff; background: rgba(255, 255, 255, 0.12); border-color: var(--line-strong); }
+.tabs { display: flex; gap: 4px; }
+.tabs .tab { flex: 1 1 0; min-width: 0; }
+.config-drawer-btn { align-self: center; margin: 0 0 0 4px; width: 26px; height: 26px; }
+.drawer-expand {
+  position: fixed; top: 50%; transform: translateY(-50%); z-index: 40;
+  width: 24px; height: 62px; border-radius: 0 12px 12px 0; border: 1px solid var(--line-strong);
+  background: rgba(15, 18, 24, 0.9); color: #dfe5ee; font-size: 20px; line-height: 1;
+  display: grid; place-items: center; cursor: pointer; backdrop-filter: blur(10px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35); transition: 0.18s;
+}
+.drawer-expand[hidden] { display: none; }
+.drawer-expand:hover { color: #fff; background: rgba(255, 91, 31, 0.28); border-color: rgba(255, 91, 31, 0.6); }
+.drawer-expand.left { left: 0; }
+.drawer-expand.right { right: 0; border-radius: 12px 0 0 12px; }
+html[data-theme="light"] .drawer-btn, html[data-theme="light"] .drawer-expand { background: rgba(15, 23, 42, 0.05); color: #334155; }
+
+/* ---------- collapsible config sections ---------- */
+.section.sec-collapsed { margin-bottom: 9px; }
+.section.sec-collapsed > :not(.section-head) { display: none !important; }
+.section.sec-collapsed > .section-head { margin-bottom: 0; }
+.sec-toggle {
+  flex: 0 0 auto; display: inline-flex; align-items: center; gap: 3px; height: 24px; padding: 0 8px;
+  border-radius: 7px; border: 1px solid var(--line); background: rgba(255, 255, 255, 0.035);
+  color: var(--muted); font-size: 10.5px; line-height: 1; cursor: pointer; transition: 0.15s; white-space: nowrap;
+}
+.sec-toggle:hover { color: #fff; border-color: var(--line-strong); background: rgba(255, 255, 255, 0.09); }
+.sec-toggle-ico { font-size: 10px; color: var(--accent); }
+html[data-theme="light"] .sec-toggle { background: rgba(15, 23, 42, 0.04); color: #475569; }
+
+/* ---------- photo panel hide / auto-dim ---------- */
+.fp-head-btns { display: flex; align-items: center; gap: 5px; }
+.photo-panel { transition: opacity 0.28s ease; }
+.photo-panel.panel-dim { opacity: 0.26; }
+.photo-panel.panel-dim:hover { opacity: 0.96; }
+.photo-panel.user-hidden { display: none !important; }
+.photo-restore {
+  position: absolute; top: 16px; right: 16px; z-index: 11; padding: 7px 12px; border-radius: 10px;
+  border: 1px solid var(--line-strong); background: rgba(13, 16, 22, 0.82); color: #e2e8f0;
+  font-size: 11.5px; cursor: pointer; backdrop-filter: blur(10px); transition: 0.15s;
+}
+.photo-restore[hidden] { display: none; }
+.photo-restore:hover { background: rgba(255, 91, 31, 0.25); border-color: rgba(255, 91, 31, 0.55); color: #fff; }
+html[data-theme="light"] .photo-restore { background: rgba(255, 255, 255, 0.88); color: #1e293b; }
+
 /* stage badge text contrast on light theme */
 html[data-theme="light"] {
   --bg: #e9edf4; --bg-soft: #f4f6fa; --panel: #ffffff; --panel-2: #f3f6fb; --panel-3: #e8edf5;

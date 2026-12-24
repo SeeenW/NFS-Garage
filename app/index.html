@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NFS GARAGE · 集结改装工坊</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230d0f13'/%3E%3Cpath d='M10 42l6-20h10l4 11 4-11h10l6 20h-8l-3-10-5 12h-8l-5-12-3 10z' fill='%23ff5b1f'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/css/style.css?v=1.4.1" />
+  <link rel="stylesheet" href="/static/css/style.css?v=1.4.2" />
   <script type="importmap">
   {
     "imports": {
@@ -61,6 +61,7 @@
           <div class="eyebrow">GARAGE / 车库</div>
           <h2>车辆列表 <span id="carCount" class="count-badge">0</span></h2>
         </div>
+        <button class="drawer-btn" id="sidebarCollapse" title="收起车辆列表（向左）" aria-label="收起车辆列表">‹</button>
       </div>
       <div class="car-list" id="carList"></div>
       <div class="sidebar-foot">
@@ -159,6 +160,7 @@
 
         <div class="float-panel scene-panel" id="scenePanel" hidden></div>
         <div class="float-panel photo-panel" id="photoPanel" hidden></div>
+        <button class="photo-restore" id="photoRestore" hidden title="重新显示拍照设置面板">⚙ 显示拍照设置</button>
         <div class="photo-vignette" id="photoVignette" hidden></div>
         <div class="photo-hint" id="photoHint" hidden>WASD 移动 · Q/E 升降 · 左键旋转场景 · 右键旋转镜头 · 滚轮调整焦距</div>
       </div>
@@ -171,11 +173,15 @@
         <button class="tab active" data-tab="parts">外观套件</button>
         <button class="tab" data-tab="wheels">轮毂轮胎</button>
         <button class="tab" data-tab="presets">配装存档</button>
+        <button class="drawer-btn config-drawer-btn" id="configCollapse" title="收起改装列表（向右）" aria-label="收起改装列表">›</button>
       </div>
       <div class="tab-body" id="tabBody"></div>
     </aside>
   </div>
 </div>
+
+  <button class="drawer-expand left" id="sidebarExpand" hidden title="展开车辆列表">›</button>
+  <button class="drawer-expand right" id="configExpand" hidden title="展开改装列表">‹</button>
 
 <!-- Export modal -->
 <div class="modal-backdrop" id="modalBackdrop" hidden>
@@ -193,6 +199,6 @@
 
 <div class="toast-wrap" id="toastWrap"></div>
 
-<script type="module" src="/static/js/app.js?v=1.4.1"></script>
+<script type="module" src="/static/js/app.js?v=1.4.2"></script>
 </body>
 </html>
