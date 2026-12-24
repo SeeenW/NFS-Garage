@@ -15,11 +15,21 @@ const fmt1 = (n) => (Math.round(Number(n) * 10) / 10).toFixed(1);
 const encPath = (rel) => '/files/' + String(rel).split('/').map(encodeURIComponent).join('/');
 
 async function api(url, opts = {}) {
-  const res = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...opts });
-  let data = null;
-  try { data = await res.json(); } catch (e) { data = null; }
-  if (!res.ok) throw new Error((data && data.error) || `请求失败 (${res.status})`);
-  return data;
+  const { timeout, ...rest } = opts || {};
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), Number(timeout) > 0 ? Number(timeout) : 120000);
+  try {
+    const res = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...rest, signal: rest.signal || ctl.signal });
+    let data = null;
+    try { data = await res.json(); } catch (e) { data = null; }
+    if (!res.ok) throw new Error((data && data.error) || `请求失败 (${res.status})`);
+    return data;
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw new Error('请求超时，请检查命令行窗口中的本地服务');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function toast(msg, type = '') {
@@ -7233,18 +7243,28 @@ function bindEvents() {
   $('#brand').addEventListener('click', () => window.scrollTo(0, 0));
 }
 
+function showBootError(e) {
+  console.error(e);
+  const msg = (e && e.message) ? e.message : String(e || '未知错误');
+  const el = $('#stageLoading'), tx = $('#stageLoadingText');
+  if (tx) tx.textContent = '启动失败：' + msg + '（请先按 Ctrl+F5 强制刷新；若仍失败，把这段提示或命令行窗口报错发给我）';
+  if (el) el.classList.remove('hidden');
+  const tn = $('#topCarName'); if (tn) tn.textContent = '初始化失败';
+  try { toast('启动失败：' + msg, 'err'); } catch (_) {}
+}
+
 async function init() {
   window.__garage = S;
-  initUiState();
-  S.viewer = new Viewer($('#gl'));
-  S.syncPhotoUI = syncPhotoUI;
-  S.viewer.onSlotsChange = () => { if (S.settingsOpen) renderScenePanel(); };
-  S.viewer.applySceneState(S.scene);
-  S.viewer.setLightState(S.scene.lights);
-  bindEvents();
-  bindAnimEvents();
-  setLoading(true, '正在读取车库索引…');
   try {
+    initUiState();
+    S.viewer = new Viewer($('#gl'));
+    S.syncPhotoUI = syncPhotoUI;
+    S.viewer.onSlotsChange = () => { if (S.settingsOpen) renderScenePanel(); };
+    S.viewer.applySceneState(S.scene);
+    S.viewer.setLightState(S.scene.lights);
+    bindEvents();
+    bindAnimEvents();
+    setLoading(true, '正在读取车库索引…');
     await loadCars();
     const hashId = decodeURIComponent((location.hash || '').replace(/^#/, ''));
     const last = localStorage.getItem('nfs_garage_last_car');
@@ -7252,10 +7272,7 @@ async function init() {
     if (pick) await selectCar(pick.id);
     else { setLoading(false); $('#topCarName').textContent = '没有发现车辆资源'; }
   } catch (e) {
-    console.error(e);
-    setLoading(false);
-    $('#topCarName').textContent = '无法连接本地服务';
-    toast('初始化失败：' + e.message, 'err');
+    showBootError(e);
   }
 }
 
