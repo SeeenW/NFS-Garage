@@ -1861,11 +1861,12 @@ def apply_scene_from_plan(scene, plan, center, radius, mn):
         xL, xR = bx0[0] + 0.28, bx1[0] - 0.28
         zS = max(0.35, halfW * 0.68)
         bxx = bx1[0] - bx0[0]
+        # physical strip sizes: (size along glTF X -> Blender X, size along glTF Z -> Blender Y)
         zone_defs = {
-            "front": ("前", (bx1[0] - 0.10, y0, cz), (0.55, 0.34)),
-            "rear": ("后", (bx0[0] + 0.10, y0, cz), (0.55, 0.34)),
-            "left": ("左", (cx, y0, cz + zS), (bxx * 0.72, 0.50)),
-            "right": ("右", (cx, y0, cz - zS), (bxx * 0.72, 0.50)),
+            "front": ("前", (bx1[0] - 0.02, y0, cz), (1.12, max(0.9, halfW * 1.55))),
+            "rear": ("后", (bx0[0] + 0.02, y0, cz), (1.12, max(0.9, halfW * 1.55))),
+            "left": ("左", (cx, y0, cz + zS), (max(1.4, bxx * 0.86), 1.32)),
+            "right": ("右", (cx, y0, cz - zS), (max(1.4, bxx * 0.86), 1.32)),
         }
         for zk, (zlbl, base_c, base_sz) in zone_defs.items():
             if not zones.get(zk, True):
@@ -1882,11 +1883,18 @@ def apply_scene_from_plan(scene, plan, center, radius, mn):
             ld.shape = "RECTANGLE"
             ld.size = max(0.2, base_sz[0] * zsx * sx)
             ld.size_y = max(0.2, base_sz[1] * zsz * sz)
-            ld.energy = (10.0 if zk in ("front", "rear") else 14.0) * bright
+            ld.energy = (9.0 if zk in ("front", "rear") else 12.0) * bright
             lo = bpy.data.objects.new("底盘灯_%s" % zlbl, ld)
-            lo.location = gltf_point_to_bl([wpos.x, max(0.04, wpos.y + 0.06), wpos.z])
-            # area lights emit along local -Z; rotate to shine upward (+Y glTF -> +Z Blender)
-            lo.rotation_euler = (math.radians(180.0), 0.0, 0.0)
+            # physical strip light at the underbody mount, shining DOWN onto the floor
+            lo.location = gltf_point_to_bl([wpos.x, max(0.04, wpos.y + 0.035), wpos.z])
+            # AREA light emits along local -Z: keep default orientation so the strip shines DOWN onto the ground
+            lo.rotation_euler = (0.0, 0.0, 0.0)
+            try:
+                lo["garage_underglow_zone"] = zk
+                lo["garage_underglow_length_m"] = round(float(ld.size if zk in ("left", "right") else ld.size_y), 3)
+                lo["garage_underglow_width_m"] = round(float(ld.size_y if zk in ("left", "right") else ld.size), 3)
+            except Exception:
+                pass
             col_stage.objects.link(lo)
 
 

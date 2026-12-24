@@ -2621,7 +2621,7 @@ def build_manifest(car, workspace=None):
             "head": {"color": "#f4f7ff", "redundant": _fx_source["head"] == "missing", **_light_adj},
             "tail": {"color": "#ff2a1a", "redundant": _fx_source["tail"] == "missing", **_light_adj},
             "reverse": {"color": "#ffffff"},
-            "interior": {"color": "#ffd8a8"},
+            "interior": {"color": "#ffd8a8", "invert": False},
             "beam": {"source": 160.0, "ratio": 0.70, "angle": 25.0},
         },
         "underglow": {

@@ -652,6 +652,10 @@ def sanitize_config(m, cfg):
         "head": _light_adj("head", True), "tail": _light_adj("tail", True),
         "reverse": _light_adj("reverse", False), "interior": _light_adj("interior", False),
     }
+    # interior glow mask can be inverted per car (packed ARM.R authored dark = emit)
+    _di = dl.get("interior") if isinstance(dl.get("interior"), dict) else {}
+    _si = sl.get("interior") if isinstance(sl.get("interior"), dict) else {}
+    out["lights"]["interior"]["invert"] = _bool_or(_si.get("invert"), _di.get("invert", False))
     db = dl.get("beam") if isinstance(dl.get("beam"), dict) else {}
     sb = sl.get("beam") if isinstance(sl.get("beam"), dict) else {}
     out["lights"]["beam"] = {
@@ -1321,8 +1325,8 @@ def build_plan(m, cfg, options, job_id, label):
                 ie = spec["interiorEmissive"]
                 try:
                     tex_files["emissive"] = derive_interior_emit(
-                        str(ws), str(TEX_CACHE), ie.get("diffuse"), ie.get("arm"),
-                        light_cols.get("interior", "#ffd8a8"), 1.0, maxsize=1024)
+                        str(ws), str(TEX_CACHE), ie.get("diffuse"), ie.get("arm"), maxsize=1024,
+                        invert=bool(((cfg.get("lights") or {}).get("interior") or {}).get("invert")))
                     spec["emissiveStrength"] = 2.4
                 except Exception:
                     spec["emissiveStrength"] = 0.0
@@ -1975,18 +1979,9 @@ class Handler(BaseHTTPRequestHandler):
                     mp = self._safe_ws_path(arm_rel) if arm_rel else None
                     if not mp or not mp.is_file():
                         return self._send(404, "arm not found", "text/plain")
-                    col = "#ffd8a8"; strength = 1.0
-                    c_raw = qs.get("c", [""])[0]
-                    if c_raw:
-                        try:
-                            pad = "=" * (-len(c_raw) % 4)
-                            cj = json.loads(base64.urlsafe_b64decode((c_raw + pad).encode("ascii")).decode("utf-8"))
-                            if isinstance(cj, dict):
-                                col = cj.get("color", col); strength = float(cj.get("strength", 1.0))
-                        except Exception:
-                            pass
-                    out = derive_interior_emit(str(WORKSPACE), str(TEX_CACHE), rel, arm_rel, col, strength,
-                                               maxsize=min(2048, max(256, maxsize)))
+                    inv = qs.get("inv", [""])[0] in ("1", "true", "True")
+                    out = derive_interior_emit(str(WORKSPACE), str(TEX_CACHE), rel, arm_rel,
+                                               maxsize=min(2048, max(256, maxsize)), invert=inv)
                     return self._serve_file(Path(out), ctype="image/png", cache=True)
                 if mode == "alphaTile":
                     try:

@@ -348,6 +348,9 @@ function ensureLightsCfg() {
       angle: bnum(bsrc.angle, Number(bd.angle) || LIGHT_BEAM_DEFAULTS.angle, 8, 55),
     },
   };
+  const inSrc = (src.interior && typeof src.interior === 'object') ? src.interior : {};
+  const inDef = (def.interior && typeof def.interior === 'object') ? def.interior : {};
+  S.cfg.lights.interior.invert = typeof inSrc.invert === 'boolean' ? inSrc.invert : !!inDef.invert;
   return S.cfg.lights;
 }
 const UG_ZONES = ['front', 'rear', 'left', 'right'];
@@ -862,6 +865,62 @@ class Viewer {
     topPlate.receiveShadow = true;
     this.scene.add(topPlate);
 
+    // Underglow floor lighting: analytic line-light contribution from the curved underbody strip lamps,
+    // evaluated per fragment on the stage floor materials (no decal planes / no textures).
+    this.ugUniforms = {
+      uUgA: { value: Array.from({ length: 16 }, () => new THREE.Vector3()) },
+      uUgB: { value: Array.from({ length: 16 }, () => new THREE.Vector3()) },
+      uUgCount: { value: 0 },
+      uUgCol: { value: new THREE.Color(0x19e3ff) },
+      uUgStrength: { value: 0.0 },
+      uUgWidth: { value: 0.46 },
+    };
+    const injectUgFloor = (mat) => {
+      mat.onBeforeCompile = (shader) => {
+        Object.assign(shader.uniforms, this.ugUniforms);
+        shader.vertexShader = shader.vertexShader
+          .replace('#include <common>', '#include <common>\nvarying vec3 vUgWorld;')
+          .replace('#include <begin_vertex>', '#include <begin_vertex>\nvUgWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+        shader.fragmentShader = shader.fragmentShader
+          .replace('#include <common>', [
+            '#include <common>',
+            'varying vec3 vUgWorld;',
+            'uniform vec3 uUgA[16];',
+            'uniform vec3 uUgB[16];',
+            'uniform int uUgCount;',
+            'uniform vec3 uUgCol;',
+            'uniform float uUgStrength;',
+            'uniform float uUgWidth;',
+          ].join('\n'))
+          .replace('#include <opaque_fragment>', [
+            'if (uUgStrength > 0.0001 && uUgCount > 0) {',
+            '  float ugGlow = 0.0;',
+            '  vec2 up = vUgWorld.xz;',
+            '  for (int i = 0; i < 16; i++) {',
+            '    if (i >= uUgCount) break;',
+            '    vec2 a = uUgA[i].xz;',
+            '    vec2 ba = uUgB[i].xz - a;',
+            '    vec2 pa = up - a;',
+            '    float hh = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-5), 0.0, 1.0);',
+            '    vec2 dd = pa - ba * hh;',
+            '    float r2 = dot(dd, dd);',
+            '    float w2 = uUgWidth * uUgWidth;',
+            '    float g = exp(-r2 / w2) + 0.32 * exp(-r2 / (w2 * 3.0));',
+            '    g *= smoothstep(0.25, 0.8, normal.y);',
+            '    ugGlow += g;',
+            '  }',
+            '  outgoingLight += uUgCol * (uUgStrength * ugGlow);',
+            '}',
+            '#include <opaque_fragment>',
+          ].join('\n'));
+      };
+      mat.customProgramCacheKey = () => 'ug-floor-v1';
+      mat.needsUpdate = true;
+    };
+    injectUgFloor(this.ground.material);
+    injectUgFloor(this.podiumMat);
+    injectUgFloor(this.plateMat);
+
     // soft contact shadow under the car so it never looks like it is floating
     this.contactShadow = new THREE.Mesh(
       new THREE.PlaneGeometry(1, 1),
@@ -1155,7 +1214,7 @@ class Viewer {
     if (!this._glowMatCache) this._glowMatCache = new Map();
     let m = this._glowMatCache.get(tex);
     if (!m) {
-      m = new THREE.MeshBasicMaterial({ map: tex, color: 0xffffff, toneMapped: false, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, transparent: true });
+      m = new THREE.MeshBasicMaterial({ map: tex, color: 0xffffff, toneMapped: false, depthWrite: true, depthTest: true, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, transparent: true });
       this._glowMatCache.set(tex, m);
     }
     return m;
@@ -1163,7 +1222,7 @@ class Viewer {
 
   _renderGlowMask() {
     if (!this.glowRT) return false;
-    if (!this._glowBlack) this._glowBlack = new THREE.MeshBasicMaterial({ color: 0x000000, toneMapped: false, depthWrite: false, side: THREE.DoubleSide });
+    if (!this._glowBlack) this._glowBlack = new THREE.MeshBasicMaterial({ color: 0x000000, toneMapped: false, depthWrite: true, depthTest: true, side: THREE.DoubleSide });
     const car = this.carGroup;
     const savedVis = [], savedMeshes = [];
     let glowCount = 0;
@@ -1176,6 +1235,8 @@ class Viewer {
       if (!o.isMesh) return;
       savedMeshes.push([o, o.material]);
       const ud = o.userData || {};
+      // windows / transparent glass must not occlude interior lamps in the glow pass
+      if (ud.glassMatName) { savedVis.push([o, o.visible]); o.visible = false; return; }
       const isLamp = !!(ud.lightMatName || ud.interiorMatName);
       const m = o.material;
       if (isLamp && m && m.emissiveMap && Number(m.emissiveIntensity) > 0.05 && o.visible) {
@@ -1465,11 +1526,13 @@ class Viewer {
       + '&st=' + stStr + '&c=' + this._b64json(c) + '&size=1024';
   }
 
-  _interiorEmitUrl(spec, color) {
+  _interiorEmitUrl(spec, invert) {
     const ie = spec.interiorEmissive;
     if (!ie || !ie.diffuse || !ie.arm) return null;
+    // interior lights use the diffuse texture's own colours, with ARM.R as intensity mask
+    // (invert flips R for cars whose packed ARM texture is authored inverted, e.g. Zonda Cinque)
     return '/api/tex?p=' + encodeURIComponent(ie.diffuse) + '&mode=intEmit&m=' + encodeURIComponent(ie.arm)
-      + '&c=' + this._b64json({ color: color || '#ffd8a8', strength: 1 }) + '&size=1024';
+      + (invert ? '&inv=1' : '') + '&v=3&size=1024';
   }
 
   _alphaTileUrls(spec, at) {
@@ -1623,6 +1686,7 @@ class Viewer {
     const lightCols = (opts.lightColors && typeof opts.lightColors === 'object') ? opts.lightColors : {};
     const interiorOn = !!(kind === 'detail' && spec.interiorEmissive && opts.interiorOn);
     const interiorColor = opts.interiorColor || '#ffd8a8';
+    const interiorInvert = !!opts.interiorInvert;
     const gcKey = isGlass ? gkeys.map((k) => gcolors[k] || '-').join(',') : '';
     const keyParts = [name];
     if (isGlass) keyParts.push('gc:' + gcKey);
@@ -1631,7 +1695,7 @@ class Viewer {
     else if (alphaCfg) keyParts.push('auv:' + alphaUv);
     if (carbonOn) keyParts.push('cb:' + carbonCfg.tiles + ':' + (carbonCfg.color1 || '') + ':' + (carbonCfg.color2 || '') + ':' + (carbonCfg.finish || 'gloss') + ':' + (carbonCfg.weave || 'twill') + ':' + (carbonCfg.texSize || 1024) + ':' + (carbonCfg.uv != null ? carbonCfg.uv : 2));
     if (lightActive) keyParts.push('lg:' + [lightState.head ? 1 : 0, lightState.tail ? 1 : 0, lightState.reverse ? 1 : 0].join('') + ':' + (lightCols.head || '') + ':' + (lightCols.tail || '') + ':' + (lightCols.reverse || ''));
-    if (interiorOn) keyParts.push('in:' + interiorColor);
+    if (interiorOn) keyParts.push('in:on' + (interiorInvert ? ':inv' : ''));
     const cacheKey = keyParts.join('|');
     if (this.matCache.has(cacheKey)) return this.matCache.get(cacheKey);
 
@@ -1748,11 +1812,11 @@ class Viewer {
         else { mat.metalness = spec.metallic == null ? 0.3 : spec.metallic; mat.roughness = spec.roughness == null ? 0.5 : spec.roughness; }
       }
       if (interiorOn) {
-        const url = this._interiorEmitUrl(spec, interiorColor);
+        const url = this._interiorEmitUrl(spec, interiorInvert);
         if (url) {
           const iuv = Number(uvSpec.diffuse != null ? uvSpec.diffuse : 0);
           const entry = this._tex(url, false, false, iuv);
-          if (entry) this._attachEmit(mat, entry, 2.0);
+          if (entry) this._attachEmit(mat, entry, interiorInvert ? 3.2 : 3.0);
         }
       }
     }
@@ -1884,7 +1948,7 @@ class Viewer {
     if (isGlass) matOpts.glassColors = opts.glassColors || this.glassColors;
     else if (opts.plateTex) matOpts.plateTex = opts.plateTex;
     if (kind === 'light') { matOpts.lightState = this.lightState; matOpts.lightColors = this.lightColors; }
-    if (kind === 'detail' && gspec.interiorEmissive) { matOpts.interiorOn = !!(this.lightState && this.lightState.interior); matOpts.interiorColor = this.lightColors.interior; }
+    if (kind === 'detail' && gspec.interiorEmissive) { matOpts.interiorOn = !!(this.lightState && this.lightState.interior); matOpts.interiorColor = this.lightColors.interior; matOpts.interiorInvert = !!this.interiorInvert; }
     const mat = this.material(entry.matName || '', matOpts);
     let mesh;
     if (entry.skin && opts.skinned) {
@@ -1915,7 +1979,7 @@ class Viewer {
       if (o.userData.lightMatName) {
         o.material = this.material(o.userData.lightMatName, { lightState: ls, lightColors: lc });
       } else if (o.userData.interiorMatName) {
-        o.material = this.material(o.userData.interiorMatName, { interiorOn: !!ls.interior, interiorColor: lc.interior || '#ffd8a8' });
+        o.material = this.material(o.userData.interiorMatName, { interiorOn: !!ls.interior, interiorColor: lc.interior || '#ffd8a8', interiorInvert: !!this.interiorInvert });
       }
     });
     this.scene.updateMatrixWorld(true);
@@ -2025,6 +2089,7 @@ class Viewer {
       head: lc.head ? lc.head.color : '#f4f7ff', tail: lc.tail ? lc.tail.color : '#ff2a1a',
       reverse: lc.reverse ? lc.reverse.color : '#ffffff', interior: lc.interior ? lc.interior.color : '#ffd8a8',
     };
+    this.interiorInvert = !!(lc.interior && lc.interior.invert);
     this.lightState = Object.assign({ head: false, tail: false, reverse: false, interior: false, underglow: false }, lightState || {});
     this.refreshLightMaterials();
     this._buildLightFixtures(cfg);
@@ -2242,6 +2307,7 @@ class Viewer {
     const g = this.underglowGroup;
     while (g.children.length) g.remove(g.children[0]);
     g.position.set(0, 0, 0); g.quaternion.identity(); g.scale.set(1, 1, 1);
+    if (this.ugUniforms) { this.ugUniforms.uUgCount.value = 0; this.ugUniforms.uUgStrength.value = 0; }
     const info = lightFixtureInfo(cfg);
     const ug = cfg.underglow || {};
     const ls = this.lightState || {};
@@ -2267,31 +2333,118 @@ class Viewer {
     const q = red ? new THREE.Quaternion().setFromEuler(new THREE.Euler(THREE.MathUtils.degToRad(adj.rx), THREE.MathUtils.degToRad(adj.ry), THREE.MathUtils.degToRad(adj.rz), 'XYZ')) : new THREE.Quaternion();
     const scl = red ? new THREE.Vector3(adj.sx, adj.sy, adj.sz) : new THREE.Vector3(1, 1, 1);
     g.position.copy(pos); g.quaternion.copy(q); g.scale.copy(scl);
-    // Soft ground glow pools only: never render the light fixture itself as visible geometry.
-    const poolGeo = new THREE.PlaneGeometry(1, 1);
-    const zadjAll = ug.zoneAdj || {};
-    const defs = {
-      front: { c: [mx[0] - 0.10, y0, cz], s: [0.62, halfW * 1.38] },
-      rear: { c: [mn[0] + 0.10, y0, cz], s: [0.62, halfW * 1.38] },
-      left: { c: [cx, y0, cz + zS], s: [(mx[0] - mn[0]) * 0.78, 0.60] },
-      right: { c: [cx, y0, cz - zS], s: [(mx[0] - mn[0]) * 0.78, 0.60] },
+
+    // Physical underglow: curved strip lamps mounted at the underbody mount (arc along the strip length,
+    // downward-arched cross-section) that shine down onto the floor. The floor glow is computed as
+    // analytic line lighting from these very strip curves on the stage floor materials — no decal planes.
+    const carLen = Math.max(1.8, mx[0] - mn[0]);
+    const stripW = 0.085;
+    const arcDrop = 0.022;
+    const bendAmt = 0.075;
+    const mkStripGeo = (L, W, bend, alongX) => {
+      const nu = 32, nv = 4;
+      const p = [], idx = [], uv = [];
+      for (let i = 0; i <= nu; i++) {
+        const u = -1 + (2 * i) / nu;
+        const along = u * L * 0.5;
+        const latBend = bend * (1 - u * u);
+        for (let j = 0; j <= nv; j++) {
+          const v = -1 + (2 * j) / nv;
+          const across = v * W * 0.5;
+          const y = -arcDrop * (1 - v * v);
+          if (alongX) p.push(along, y, latBend + across);
+          else p.push(latBend + across, y, along);
+          uv.push(u * 0.5 + 0.5, v * 0.5 + 0.5);
+        }
+      }
+      for (let i = 0; i < nu; i++) {
+        for (let j = 0; j < nv; j++) {
+          const a = i * (nv + 1) + j, b = a + 1, c = a + (nv + 1), d = c + 1;
+          idx.push(a, c, b, b, c, d);
+        }
+      }
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(p, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+      geo.setIndex(idx);
+      geo.computeVertexNormals();
+      return geo;
     };
+    const stripMat = (intensity, halo) => new THREE.ShaderMaterial({
+      uniforms: { uColor: { value: col.clone() }, uIntensity: { value: intensity }, uHalo: { value: halo ? 1 : 0 } },
+      vertexShader: [
+        'varying vec2 vUv;',
+        'void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+      ].join('\n'),
+      fragmentShader: [
+        'uniform vec3 uColor; uniform float uIntensity; uniform float uHalo; varying vec2 vUv;',
+        'void main(){',
+        '  float u = vUv.x * 2.0 - 1.0; float v = vUv.y * 2.0 - 1.0;',
+        '  float ends = smoothstep(1.0, 0.80, abs(u));',
+        '  float core = max(0.0, 1.0 - abs(v));',
+        '  if (uHalo > 0.5) {',
+        '    float a = ends * pow(core, 2.2) * uIntensity;',
+        '    gl_FragColor = vec4(uColor * a, a);',
+        '    return;',
+        '  }',
+        '  float body = pow(core, 1.35);',
+        '  float a = ends * (0.20 + 0.80 * body) * uIntensity;',
+        '  vec3 c = mix(uColor, vec3(1.0), pow(body, 3.0) * 0.22);',
+        '  gl_FragColor = vec4(c * a, a);',
+        '}',
+      ].join('\n'),
+      transparent: true, blending: THREE.AdditiveBlending, premultipliedAlpha: true,
+      depthWrite: false, depthTest: true, side: THREE.DoubleSide, toneMapped: false,
+    });
+
+    const defs = {
+      front: { c: [mx[0] - 0.09, y0, cz], alongX: false, L: halfW * 1.30, bend: bendAmt, dir: 1 },
+      rear:  { c: [mn[0] + 0.09, y0, cz], alongX: false, L: halfW * 1.30, bend: -bendAmt, dir: -1 },
+      left:  { c: [cx, y0, cz + zS * 0.92], alongX: true, L: carLen * 0.72, bend: 0.085, dir: 1 },
+      right: { c: [cx, y0, cz - zS * 0.92], alongX: true, L: carLen * 0.72, bend: -0.085, dir: -1 },
+    };
+    const zadjAll = ug.zoneAdj || {};
+    const built = [];
     for (const zk of UG_ZONES) {
       if (!zones[zk]) continue;
       const df = defs[zk];
       const za = normT3(zadjAll[zk] || {}, 2000);
-      const mat = new THREE.MeshBasicMaterial({ map: this._glowTexture(), color: col, transparent: true, opacity: Math.min(0.64, 0.36 * bright), blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false });
-      const m = new THREE.Mesh(poolGeo, mat);
-      m.rotation.set(-Math.PI / 2, 0, THREE.MathUtils.degToRad(za.ry || 0));
-      const lc = new THREE.Vector3(df.c[0] - pivot.x + za.dx * 0.001, df.c[1] - pivot.y + za.dy * 0.001, df.c[2] - pivot.z + za.dz * 0.001);
-      m.position.copy(lc);
-      // plane local X -> world X, local Y -> world Z after rotation; map per-zone scale
-      m.scale.set(Math.max(0.1, df.s[0] * za.sx), Math.max(0.1, df.s[1] * za.sz), 1);
-      m.renderOrder = 2;
-      g.add(m);
-      const pl = new THREE.PointLight(col, 0.6 * bright, 3.4, 2);
-      pl.position.copy(lc).add(new THREE.Vector3(0, 0.14, 0));
-      g.add(pl);
+      const zg = new THREE.Group();
+      zg.position.set(df.c[0] - pivot.x + za.dx * 0.001, df.c[1] - pivot.y + za.dy * 0.001, df.c[2] - pivot.z + za.dz * 0.001);
+      zg.rotation.y = THREE.MathUtils.degToRad(za.ry || 0);
+      zg.scale.set(za.sx, za.sy, za.sz);
+      g.add(zg);
+      const coreMesh = new THREE.Mesh(mkStripGeo(df.L, stripW, df.bend, df.alongX), stripMat(Math.min(1.2, 0.82 * bright), false));
+      coreMesh.renderOrder = 2; coreMesh.frustumCulled = false;
+      zg.add(coreMesh);
+      const haloMesh = new THREE.Mesh(mkStripGeo(df.L * 1.01, stripW * 3.0, df.bend, df.alongX), stripMat(Math.min(0.6, 0.30 * bright), true));
+      haloMesh.position.y = -0.012;
+      haloMesh.renderOrder = 2; haloMesh.frustumCulled = false;
+      zg.add(haloMesh);
+      built.push({ zg, df });
+    }
+    if (this.ugUniforms && built.length) {
+      this.carGroup.updateMatrixWorld(true);
+      const A = this.ugUniforms.uUgA.value, B = this.ugUniforms.uUgB.value;
+      let seg = 0;
+      const wp = new THREE.Vector3();
+      for (const { zg, df } of built) {
+        const NL = 4; // 4 segments (5 points) along the arc per zone
+        let prev = null;
+        for (let i = 0; i <= NL; i++) {
+          const u = -1 + (2 * i) / NL;
+          const along = u * df.L * 0.5;
+          const lat = df.bend * (1 - u * u);
+          const y = -0.012;
+          if (df.alongX) wp.set(along, y, lat); else wp.set(lat, y, along);
+          wp.applyMatrix4(zg.matrixWorld);
+          if (prev && seg < 16) { A[seg].copy(prev); B[seg].copy(wp); seg++; }
+          prev = (prev || new THREE.Vector3()).copy(wp);
+        }
+      }
+      this.ugUniforms.uUgCount.value = seg;
+      this.ugUniforms.uUgCol.value.copy(col);
+      this.ugUniforms.uUgStrength.value = 0.22 * bright;
     }
   }
 
@@ -4101,6 +4254,7 @@ function summarize(cfg = S.cfg) {
     }
     if ((lightsNow.reverse || {}).color !== (lightsDef.reverse || {}).color) seg.push('倒车灯色');
     if ((lightsNow.interior || {}).color !== (lightsDef.interior || {}).color) seg.push('内饰灯色');
+    if (!!(lightsNow.interior || {}).invert !== !!(lightsDef.interior || {}).invert) seg.push('内饰灯遮罩反色');
     parts.push('车灯 ' + seg.slice(0, 3).join(' / ')); changes.push('lights');
   }
   const ugNow = cfg.underglow || {}, ugDef = d.underglow || {};
@@ -4511,9 +4665,10 @@ function lightsSectionHTML() {
       </div>`;
       })()}
       <div class="light-card">
-        <div class="light-card-head"><div class="light-card-title">倒车灯 <small>TEX_Light_Mask B 通道</small></div>${colorInputHTML('lights.reverse.color', lc.reverse.color, '倒车灯颜色')}</div>
-        <div class="light-card-head" style="margin-top:9px"><div class="light-card-title">内饰氛围灯 <small>复用 TEX_Details_INT_D · ARM.R 为遮罩</small></div><div class="fp-kv"><button class="link-btn" data-reset-lights-simple="1">恢复默认</button>${colorInputHTML('lights.interior.color', lc.interior.color, '内饰灯颜色')}</div></div>
-        <p class="section-note" style="margin-top:6px">内饰灯通过自发光贴图自然点亮（无额外灯具）；开 / 关由「场景设置 → 车灯控制」控制。车灯默认全部关闭。</p>
+        <div class="light-card-head"><div class="light-card-title">倒车灯 <small>TEX_Light_Mask B 通道</small></div><div class="fp-kv"><button class="link-btn" data-reset-lights-simple="1">恢复默认</button>${colorInputHTML('lights.reverse.color', lc.reverse.color, '倒车灯颜色')}</div></div>
+        <div class="light-card-head" style="margin-top:9px"><div class="light-card-title">内饰氛围灯 <small>TEX_Details_INT_D 自身颜色 · TEX_Details_INT_ARM.R 发光强度</small></div></div>
+        <label class="check-row" style="padding:7px 0"><input type="checkbox" id="interiorInvertToggle" ${lc.interior && lc.interior.invert ? 'checked' : ''}/><span>反色强度遮罩（ARM.R 反相）<small>部分车辆的 ARM 打包贴图是反色的（黑 = 发光、白 = 不发光），勾选后按 255 − R 作为发光强度，避免座椅等不该亮的地方发亮。</small></span></label>
+        <p class="section-note" style="margin-top:6px">内饰灯不调色：直接把 <code>TEX_Details_INT_D</code> 的自身颜色作为自发光贴图，并用 <code>TEX_Details_INT_ARM</code> 的 <b>R 通道</b>作为发光强度遮罩（白 = 全亮、黑 = 不亮、灰度 = 亮度细节），无额外灯具；若该贴图反色可勾选上方「反色强度遮罩」。开 / 关由「场景设置 → 车灯控制」或面板上方开关控制，默认关闭。预览与 Blender 导出共用该设置。</p>
       </div>
       <div class="light-card">
         <div class="light-card-head"><div class="light-card-title">底盘灯 <small>地面柔光 · 不显示灯源</small></div>
@@ -5402,7 +5557,7 @@ async function onPanelClick(e) {
   }
   if (t.closest('[data-reset-lights-simple]')) {
     const lc = ensureLightsCfg();
-    lc.reverse = { color: '#ffffff' }; lc.interior = { color: '#ffd8a8' };
+    lc.reverse = { color: '#ffffff' }; lc.interior = { color: '#ffd8a8', invert: false };
     S.presetId = null; S.viewer.syncLighting(S.cfg, S.scene.lights); renderPanel(); updateMeta(); return;
   }
   if (t.closest('[data-reset-underglow]')) {
@@ -5804,6 +5959,13 @@ function onPanelChange(e) {
     S.viewer.syncLighting(S.cfg, S.scene.lights);
     renderPanel(); updateMeta();
     if (S.settingsOpen) renderScenePanel();
+    return;
+  }
+  if (t.id === 'interiorInvertToggle') {
+    const lc = ensureLightsCfg();
+    lc.interior.invert = !!t.checked;
+    S.presetId = null;
+    S.viewer.syncLighting(S.cfg, S.scene.lights);
     return;
   }
   if (t.id === 'underglowInstalledToggle') {

@@ -1183,13 +1183,17 @@ def derive_light_emit(workspace, cache_dir, on_rel, mask_rel, state, colors=None
             return out_png
 
 
-def derive_interior_emit(workspace, cache_dir, diffuse_rel, arm_rel, color="#ffd8a8", strength=1.0, maxsize=1024):
-    """Interior ambient light: TEX_Details_INT_D * ARM.R channel tinted by ``color``."""
+def derive_interior_emit(workspace, cache_dir, diffuse_rel, arm_rel, color=None, strength=1.0, maxsize=1024, invert=False):
+    """Interior ambient light: TEX_Details_INT_D (own colours) * ARM.R intensity mask.
+
+    The tint colour / strength arguments are kept for signature compatibility but are ignored:
+    the R channel of the packed ARM texture is the glow intensity mask (white = emit, black = off,
+    grey = brightness detail). Some cars (e.g. Zonda Cinque) author that channel inverted
+    (dark = emit), so ``invert=True`` flips R (255 - r) before masking.
+    """
+    invert = bool(invert)
     diffuse_rel = (diffuse_rel or "").replace("\\", "/")
     arm_rel = (arm_rel or "").replace("\\", "/")
-    rgb = _hex_rgb255(color) if isinstance(color, str) and _GLASS_HEX_RE.match(color.strip()) else _hex_rgb255("#ffd8a8")
-    k = max(0.0, min(2.0, float(strength or 1.0)))
-    rgb = [min(255, v * k) for v in rgb]
     try:
         mt_d = int(os.path.getmtime(os.path.join(workspace, diffuse_rel)))
     except OSError:
@@ -1198,8 +1202,7 @@ def derive_interior_emit(workspace, cache_dir, diffuse_rel, arm_rel, color="#ffd
         mt_a = int(os.path.getmtime(os.path.join(workspace, arm_rel)))
     except OSError:
         mt_a = 0
-    raw = json.dumps({"c": [round(v, 1) for v in rgb], "s": maxsize}, sort_keys=True)
-    key = hashlib.sha1(("intemit|%s|%d|%s|%d|%s" % (diffuse_rel, mt_d, arm_rel, mt_a, raw)).encode("utf-8")).hexdigest()[:20]
+    key = hashlib.sha1(("intemit3|%s|%d|%s|%d|%d|%d" % (diffuse_rel, mt_d, arm_rel, mt_a, maxsize, 1 if invert else 0)).encode("utf-8")).hexdigest()[:20]
     os.makedirs(cache_dir, exist_ok=True)
     out_png = os.path.join(cache_dir, key + "_int.png")
     if os.path.exists(out_png):
@@ -1218,8 +1221,9 @@ def derive_interior_emit(workspace, cache_dir, diffuse_rel, arm_rel, color="#ffd
                 diff = diff.resize(sz, Image.LANCZOS)
                 arm = arm.resize(sz, Image.LANCZOS)
             r = arm.split()[0]
+            if invert:
+                r = r.point(lambda v: 255 - v)
             out = ImageChops.multiply(diff, Image.merge("RGB", (r, r, r)))
-            out = ImageChops.multiply(out, _solid_rgb(diff.size, rgb))
             tmp = out_png + ".tmp.png"
             out.save(tmp, "PNG", optimize=True)
             os.replace(tmp, out_png)
