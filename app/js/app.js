@@ -41,21 +41,45 @@ const S = {
   scene: null, scenePresets: [], settingsOpen: false, doors: { L: false, R: false },
   photoMode: false, photo: null, engineOn: false, theme: { mode: 'dark', accent: '#ff5b1f' },
   doorAnimCache: null,
-  animSlots: [], defaultPresetId: null, hdriFiles: null, hdriDir: 'Downloads',
+  animSlots: [], defaultPresetId: null, hdriFiles: null, hdriDir: '', hdriParent: '', hdriError: '', hdriPicking: false,
 };
 
 /* ==========================================================================
    Scene / theme / photo / fixture helpers
    ========================================================================== */
+const CARBON_FINISH_DEFAULTS = {
+  gloss: { label: '亮光碳纤（清漆）', clearcoat: 1.0, clearcoatRoughness: 0.035, roughness: 0.30, normal: 1.15 },
+  satin: { label: '缎面碳纤', clearcoat: 0.70, clearcoatRoughness: 0.16, roughness: 0.46, normal: 1.0 },
+  matte: { label: '哑光碳纤', clearcoat: 0.03, clearcoatRoughness: 0.62, roughness: 0.76, normal: 0.85 },
+};
+const CARBON_WEAVE_LABELS = {
+  carbon1: '随附 · 碳纤斜纹 1（经典）',
+  carbon2: '随附 · 碳纤斜纹 2（细密）',
+  kevlar1: '随附 · 凯夫拉 1（橄榄金）',
+  matte: '随附 · 哑光碳纤',
+  polished: '随附 · 亮光碳纤',
+  twill: '程序 · 2×2 斜纹（16×16 密度）',
+  plain: '程序 · 1×1 平纹（16×16 密度）',
+};
+const CARBON_PROCEDURAL = ['twill', 'plain'];
+
 const PAINT_TYPE_LABELS = { solid: '纯色漆', metallic: '金属漆', pearl: '珠光漆', matte: '哑光漆', chameleon: '变色龙漆' };
+const PAINT_TYPE_DEFAULTS = {
+  solid: { metallic: 0.06, roughness: 0.42, clearcoat: 0.60, clearcoatRoughness: 0.07, flake: 0.0 },
+  metallic: { metallic: 0.75, roughness: 0.28, clearcoat: 0.85, clearcoatRoughness: 0.05, flake: 0.55 },
+  pearl: { metallic: 0.55, roughness: 0.24, clearcoat: 0.95, clearcoatRoughness: 0.04, flake: 0.35 },
+  matte: { metallic: 0.04, roughness: 0.68, clearcoat: 0.08, clearcoatRoughness: 0.35, flake: 0.0 },
+  chameleon: { metallic: 0.80, roughness: 0.22, clearcoat: 0.95, clearcoatRoughness: 0.04, flake: 0.45 },
+};
 const ENV_LABELS = { dawn: '清晨', day: '白昼', dusk: '傍晚', midnight: '午夜' };
+const LIGHT_BEAM_DEFAULTS = { source: 160, ratio: 0.70, angle: 25 };
 const STUDIO_TYPES = { directional: '平行光', point: '点光', spot: '聚光', area: '柔光面光' };
 const LIGHT_NAMES_DOOR = { L: '左侧车门', R: '右侧车门' };
 
 function defaultScene() {
   return {
-    env: 'dark', envFile: '', envIntensity: 1.0,
-    shadows: true, shadowSoft: 1, ao: true, taa: true, renderScale: 1, studioOn: true, animStopEnd: true,
+    env: 'dark', envFile: '', envPath: '', envIntensity: 1.0,
+    shadows: true, shadowSoft: 1, ao: true, taa: true, fogDensity: 0.2, renderScale: 1, studioOn: true, animStopEnd: true,
     lights: { head: false, tail: false, reverse: false, interior: false, underglow: false },
     studio: [
       { enabled: true, type: 'directional', color: '#fff3e2', intensity: 2.5, pos: [4.5, 8.5, 5.5], target: [0, 0.5, 0], size: 2.2, angle: 40, shadow: true },
@@ -71,9 +95,11 @@ function normSceneState(src) {
   const out = Object.assign({}, d, s);
   out.env = ['dark', 'dawn', 'day', 'dusk', 'midnight', 'custom'].includes(s.env) ? s.env : d.env;
   out.envFile = typeof s.envFile === 'string' ? s.envFile : '';
+  out.envPath = typeof s.envPath === 'string' ? s.envPath : '';
   out.envIntensity = Math.max(0.2, Math.min(3, Number.isFinite(Number(s.envIntensity)) ? Number(s.envIntensity) : 1));
   out.shadows = typeof s.shadows === 'boolean' ? s.shadows : d.shadows;
   out.shadowSoft = Math.max(0, Math.min(3, Number.isFinite(Number(s.shadowSoft)) ? Number(s.shadowSoft) : 1));
+  out.fogDensity = Math.max(0, Math.min(1, Number.isFinite(Number(s.fogDensity)) ? Number(s.fogDensity) : 0.2));
   out.ao = typeof s.ao === 'boolean' ? s.ao : d.ao;
   out.taa = typeof s.taa === 'boolean' ? s.taa : d.taa;
   out.studioOn = typeof s.studioOn === 'boolean' ? s.studioOn : d.studioOn;
@@ -125,6 +151,58 @@ function applyTheme() {
   root.style.setProperty('--accent-rgb', rgb.join(','));
   saveJson('nfs_garage_theme', S.theme);
 }
+function parseRadianceHDR(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let pos = 0;
+  const readLine = () => {
+    let str = '';
+    while (pos < bytes.length) {
+      const c = bytes[pos++];
+      if (c === 10) { if (str.endsWith('\r')) str = str.slice(0, -1); return str; }
+      str += String.fromCharCode(c);
+    }
+    return str;
+  };
+  while (pos < bytes.length) { const l = readLine(); if (!l) break; }
+  const res = readLine().trim();
+  const mm = res.match(/-Y\s+(\d+)\s+\+X\s+(\d+)/);
+  if (!mm) throw new Error('不支持的 HDR 分辨率行：' + res);
+  const height = parseInt(mm[1], 10), width = parseInt(mm[2], 10);
+  const out = new Float32Array(width * height * 4);
+  const scan = new Uint8Array(width * 4);
+  for (let y = 0; y < height; y++) {
+    const b0 = bytes[pos], b1 = bytes[pos + 1];
+    if (width >= 8 && width <= 32767 && b0 === 2 && b1 === 2 && (((bytes[pos + 2] << 8) | bytes[pos + 3]) === width)) {
+      pos += 4;
+      for (let c = 0; c < 4; c++) {
+        let x = 0;
+        while (x < width) {
+          const code = bytes[pos++];
+          if (code > 128) {
+            const n = code - 128, v = bytes[pos++];
+            for (let k = 0; k < n && x < width; k++) scan[(x++) * 4 + c] = v;
+          } else {
+            for (let k = 0; k < code && x < width; k++) scan[(x++) * 4 + c] = bytes[pos++];
+          }
+        }
+      }
+    } else {
+      for (let i = 0; i < width * 4; i++) scan[i] = bytes[pos++];
+    }
+    const row = height - 1 - y;
+    for (let x = 0; x < width; x++) {
+      const r = scan[x * 4], g = scan[x * 4 + 1], b = scan[x * 4 + 2], e = scan[x * 4 + 3];
+      const idx = (row * width + x) * 4;
+      if (e === 0) { out[idx] = 0; out[idx + 1] = 0; out[idx + 2] = 0; out[idx + 3] = 1; }
+      else {
+        const f = Math.pow(2, e - 136);
+        out[idx] = r * f; out[idx + 1] = g * f; out[idx + 2] = b * f; out[idx + 3] = 1;
+      }
+    }
+  }
+  return { width, height, data: out };
+}
+
 function defaultPhoto() {
   return {
     exposure: 0, contrast: 0, saturation: 0, temperature: 0, tint: 0, vignette: 0.25,
@@ -143,19 +221,29 @@ function loadPhotoState() {
 }
 function savePhotoState() { saveJson('nfs_garage_photo', S.photo); }
 
-async function loadHdriList(force = false) {
-  if (!force && Array.isArray(S.hdriFiles)) return S.hdriFiles;
-  S.hdriFiles = null;
+async function loadHdriList(force = false, dir = null) {
+  if (!force && !dir && Array.isArray(S.hdriFiles)) return S.hdriFiles;
+  S.hdriError = '';
   try {
-    const r = await api('/api/hdri/list');
-    S.hdriFiles = r.files || [];
-    S.hdriDir = r.dir || 'Downloads';
-    if (S.hdriFiles.length && S.scene && S.scene.env === 'custom' && !S.scene.envFile) {
-      S.scene.envFile = S.hdriFiles[0].name;
+    const url = '/api/hdri/list' + (dir ? ('?dir=' + encodeURIComponent(dir)) : '');
+    const r = await api(url);
+    if (r && r.error) throw new Error(r.error);
+    S.hdriFiles = (r && r.files) || [];
+    S.hdriDir = (r && r.dir) || dir || '';
+    S.hdriParent = (r && r.parent) || '';
+    if (S.hdriFiles.length && S.scene && S.scene.env === 'custom' && !S.scene.envPath && !S.scene.envFile) {
+      const first = S.hdriFiles[0];
+      S.scene.envPath = first.path || first.name;
+      S.scene.envFile = first.name || '';
       saveJson('nfs_garage_scene', S.scene);
       if (S.viewer) S.viewer.applySceneState(S.scene);
     }
-  } catch (e) { S.hdriFiles = []; S.hdriDir = 'Downloads'; }
+  } catch (e) {
+    S.hdriError = String((e && e.message) || e || '扫描失败');
+    if (dir) S.hdriDir = dir;
+    S.hdriFiles = [];
+    S.hdriParent = '';
+  }
   return S.hdriFiles;
 }
 
@@ -199,15 +287,24 @@ function ensureLightsCfg() {
     const out = { color: hexOr(o.color, hexOr(d.color, fb.color)) };
     if (adj) {
       out.redundant = typeof o.redundant === 'boolean' ? o.redundant : !!d.redundant;
-      Object.assign(out, normMountAdj(o.dx !== undefined ? o : d, 1500));
+      const hasAdj = ['dx', 'dy', 'dz', 'rx', 'ry', 'rz', 'scale', 'spread'].some((k) => o[k] !== undefined);
+      Object.assign(out, normLightAdj(hasAdj ? o : d, 1500));
     }
     return out;
   };
+  const bd = Object.assign({}, LIGHT_BEAM_DEFAULTS, (def.beam && typeof def.beam === 'object') ? def.beam : {});
+  const bsrc = (src.beam && typeof src.beam === 'object') ? src.beam : {};
+  const bnum = (v, fb, lo, hi) => { const n = Number(v); return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : fb; };
   S.cfg.lights = {
     head: mk('head', { color: '#f4f7ff', redundant: false }, true),
     tail: mk('tail', { color: '#ff2a1a', redundant: false }, true),
     reverse: mk('reverse', { color: '#ffffff' }, false),
     interior: mk('interior', { color: '#ffd8a8' }, false),
+    beam: {
+      source: bnum(bsrc.source, Number(bd.source) || LIGHT_BEAM_DEFAULTS.source, 30, 400),
+      ratio: bnum(bsrc.ratio, Number(bd.ratio) || LIGHT_BEAM_DEFAULTS.ratio, 0.35, 1.3),
+      angle: bnum(bsrc.angle, Number(bd.angle) || LIGHT_BEAM_DEFAULTS.angle, 8, 55),
+    },
   };
   return S.cfg.lights;
 }
@@ -239,6 +336,20 @@ function ensureUnderglowCfg() {
   };
   return S.cfg.underglow;
 }
+let _exhPortSeq = 0;
+function newExhaustPort() {
+  return { id: 'ep' + Date.now().toString(36) + (++_exhPortSeq).toString(36), ...normT3({}, 2000) };
+}
+function normExhaustPorts(src, def) {
+  const raw = Array.isArray(src) ? src : (Array.isArray(def) ? def : []);
+  const out = [];
+  for (const p of raw.slice(0, 64)) {
+    if (!p || typeof p !== 'object') continue;
+    const t = normT3(p, 2000);
+    out.push({ id: String(p.id || ('ep' + (out.length + 1) + Date.now().toString(36))).slice(0, 40), ...t });
+  }
+  return out;
+}
 function ensureExhaustCfg() {
   if (!S.cfg) return null;
   const def = ((S.manifest && S.manifest.defaultConfig) || {}).exhaust || {};
@@ -249,6 +360,7 @@ function ensureExhaustCfg() {
     color: hexOr(src.color, hexOr(def.color, '#ff7a1a')),
     redundant: typeof src.redundant === 'boolean' ? src.redundant : (def.redundant !== false),
     ...t,
+    ports: normExhaustPorts(src.ports, def.ports),
   };
   return S.cfg.exhaust;
 }
@@ -257,24 +369,56 @@ function ensurePaintsCfg() {
   const def = ((S.manifest && S.manifest.defaultConfig) || {}).paints || {};
   const src = (S.cfg.paints && typeof S.cfg.paints === 'object') ? S.cfg.paints : {};
   const out = {};
+  const num = (v, fb) => (Number.isFinite(Number(v)) ? Number(v) : fb);
   let first = true;
   for (const zn of Object.keys(def)) {
     const d = def[zn] || {}, z = (src[zn] && typeof src[zn] === 'object') ? src[zn] : {};
+    const dType = PAINT_TYPE_LABELS[d.type] ? d.type : 'metallic';
+    const type = PAINT_TYPE_LABELS[z.type] ? z.type : dType;
+    const td = PAINT_TYPE_DEFAULTS[type] || PAINT_TYPE_DEFAULTS.metallic;
+    const dd = PAINT_TYPE_DEFAULTS[dType] || PAINT_TYPE_DEFAULTS.metallic;
     const color = hexOr(z.color, first && hexOr(S.cfg.paint, null) ? hexOr(S.cfg.paint, null) : hexOr(d.color, '#c0392b'));
     out[zn] = {
       color,
       color2: hexOr(z.color2, hexOr(d.color2, '#ffffff')),
-      type: PAINT_TYPE_LABELS[z.type] ? z.type : (PAINT_TYPE_LABELS[d.type] ? d.type : 'metallic'),
-      metallic: Math.max(0, Math.min(1, Number.isFinite(Number(z.metallic)) ? Number(z.metallic) : (d.metallic ?? 0.72))),
-      roughness: Math.max(0.02, Math.min(1, Number.isFinite(Number(z.roughness)) ? Number(z.roughness) : (d.roughness ?? 0.27))),
-      clearcoat: Math.max(0, Math.min(1, Number.isFinite(Number(z.clearcoat)) ? Number(z.clearcoat) : (d.clearcoat ?? 0.85))),
-      clearcoatRoughness: Math.max(0.01, Math.min(1, Number.isFinite(Number(z.clearcoatRoughness)) ? Number(z.clearcoatRoughness) : (d.clearcoatRoughness ?? 0.06))),
+      type,
+      metallic: Math.max(0, Math.min(1, num(z.metallic, num(d.metallic, dd.metallic)))),
+      roughness: Math.max(0.02, Math.min(1, num(z.roughness, num(d.roughness, dd.roughness)))),
+      clearcoat: Math.max(0, Math.min(1, num(z.clearcoat, num(d.clearcoat, dd.clearcoat)))),
+      clearcoatRoughness: Math.max(0.01, Math.min(1, num(z.clearcoatRoughness, num(d.clearcoatRoughness, dd.clearcoatRoughness)))),
+      flake: Math.max(0, Math.min(1, num(z.flake, num(d.flake, num(d.defaultFlake, dd.flake))))),
+      flakeSize: Math.max(1, Math.min(24, num(z.flakeSize, num(d.flakeSize, num(d.defaultFlakeSize, 6))))),
     };
     first = false;
   }
-  if (!Object.keys(out).length) out.paint = { color: hexOr(S.cfg.paint, '#c0392b'), color2: '#ffffff', type: 'metallic', metallic: 0.72, roughness: 0.27, clearcoat: 0.85, clearcoatRoughness: 0.06 };
+  if (!Object.keys(out).length) {
+    const td = PAINT_TYPE_DEFAULTS.metallic;
+    out.paint = { color: hexOr(S.cfg.paint, '#c0392b'), color2: '#ffffff', type: 'metallic', ...td, flakeSize: 6 };
+  }
   S.cfg.paints = out;
   S.cfg.paint = Object.values(out)[0].color;
+  return out;
+}
+function ensureCarbonCfg() {
+  if (!S.cfg) return null;
+  const mats = (S.manifest && S.manifest.carbonTileMats) || [];
+  const def = ((S.manifest && S.manifest.defaultConfig) || {}).carbonTile || {};
+  const src = (S.cfg.carbonTile && typeof S.cfg.carbonTile === 'object') ? S.cfg.carbonTile : {};
+  const out = {};
+  for (const t of mats) {
+    const mn = t.mat; const d = def[mn] || {}, v = src[mn] || {};
+    out[mn] = {
+      enabled: typeof v.enabled === 'boolean' ? v.enabled : (d.enabled !== false),
+      tiles: Math.max(1, Math.min(128, Math.round(Number.isFinite(Number(v.tiles)) ? Number(v.tiles) : (d.tiles || t.tiles || 11)))),
+      texSize: Math.max(256, Math.min(4096, Math.round(Number.isFinite(Number(v.texSize)) ? Number(v.texSize) : (d.texSize || t.texSize || 1024)))),
+      uv: Math.max(0, Math.min(3, Math.round(Number.isFinite(Number(v.uv)) ? Number(v.uv) : (d.uv != null ? Number(d.uv) : (t.uv != null ? Number(t.uv) : 2))))),
+      color1: hexOr(v.color1, hexOr(d.color1, hexOr(t.color1, '#575757'))),
+      color2: hexOr(v.color2, hexOr(d.color2, hexOr(t.color2, '#424242'))),
+      finish: CARBON_FINISH_DEFAULTS[v.finish] ? v.finish : (CARBON_FINISH_DEFAULTS[d.finish] ? d.finish : (CARBON_FINISH_DEFAULTS[t.finish] ? t.finish : 'gloss')),
+      weave: CARBON_WEAVE_LABELS[v.weave] ? v.weave : (CARBON_WEAVE_LABELS[d.weave] ? d.weave : (CARBON_WEAVE_LABELS[t.weave] ? t.weave : ((CARBON_FINISH_DEFAULTS[(v.finish || d.finish || t.finish || 'gloss')] ? (v.finish || d.finish || t.finish) : 'gloss') === 'matte' ? 'matte' : ((v.finish || d.finish || t.finish) === 'satin' ? 'carbon2' : 'carbon1')))),
+    };
+  }
+  S.cfg.carbonTile = out;
   return out;
 }
 function ensureAlphaCfg() {
@@ -298,7 +442,7 @@ function ensureAlphaCfg() {
 function ensureAllCfg() {
   if (!S.cfg) return;
   ensurePlatesCfg(); ensureSpoilerAdj(); ensureWheelManual();
-  ensureLightsCfg(); ensureUnderglowCfg(); ensureExhaustCfg(); ensurePaintsCfg(); ensureAlphaCfg();
+  ensureLightsCfg(); ensureUnderglowCfg(); ensureExhaustCfg(); ensurePaintsCfg(); ensureAlphaCfg(); ensureCarbonCfg();
   if (typeof S.cfg.steer !== 'object' || S.cfg.steer == null) S.cfg.steer = { angle: 0 };
   S.cfg.steer.angle = Math.max(-45, Math.min(45, Number(S.cfg.steer.angle) || 0));
 }
@@ -329,7 +473,7 @@ function fixtureLists(cfg = S.cfg) {
 }
 function lightFixtureInfo(cfg = S.cfg) {
   const fl = fixtureLists(cfg); const lc = ensureLightsCfg();
-  const adjL = (lst, adj) => lst.map((e) => ({ name: e.name, matrix: adjustMountMatrix(e.matrix, adj, 1500) }));
+  const adjL = (lst, adj) => spreadLightItems(lst.map((e) => ({ name: e.name, matrix: adjustMountMatrix(e.matrix, adj, 1500) })), adj && adj.spread);
   const rawL = (lst) => lst.map((e) => ({ name: e.name, matrix: e.matrix.slice() }));
   const mkLight = (key, srcKey) => {
     const red = !!lc[key].redundant;
@@ -343,15 +487,37 @@ function lightFixtureInfo(cfg = S.cfg) {
   const ug = ensureUnderglowCfg(), ex = ensureExhaustCfg();
   const ugRed = !!ug.redundant, exRed = !!ex.redundant;
   const ugItems = ugRed ? fl.lists.underglow.map((e) => ({ name: e.name, matrix: adjustTransform3Matrix(e.matrix, ug, 2000) })) : rawL(fl.lists.underglow);
-  const exItems = exRed ? fl.lists.exhaust.map((e) => ({ name: e.name, matrix: adjustTransform3Matrix(e.matrix, ex, 2000) })) : rawL(fl.lists.exhaust);
-  const bfItems = exRed ? fl.lists.backfire.map((e) => ({ name: e.name, matrix: adjustTransform3Matrix(e.matrix, ex, 2000) })) : rawL(fl.lists.backfire);
+  const customPorts = (exRed && Array.isArray(ex.ports) && ex.ports.length) ? ex.ports.slice(0, 64) : null;
+  let exItems, bfItems, exDirs = [];
+  if (customPorts) {
+    // Redundant mode custom exhaust slots: positions relative to the estimated rear exhaust anchor.
+    const bb = fl.bbox || { min: [-2.2, 0, -0.9], max: [2.2, 1.2, 0.9] };
+    const sx = bb.max[0] - bb.min[0], sy = bb.max[1] - bb.min[1];
+    const base = [bb.min[0] + sx * 0.015, bb.min[1] + sy * 0.22, (bb.min[2] + bb.max[2]) * 0.5];
+    exItems = customPorts.map((pt, idx) => {
+      const a = normT3(pt, 2000);
+      const pos = new THREE.Vector3(base[0] + a.dx / 1000, base[1] + a.dy / 1000, base[2] + a.dz / 1000);
+      const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(
+        THREE.MathUtils.degToRad(a.rx), THREE.MathUtils.degToRad(a.ry), THREE.MathUtils.degToRad(a.rz), 'XYZ'));
+      const local = new THREE.Matrix4().compose(pos, q, new THREE.Vector3(a.sx, a.sy, a.sz)).toArray();
+      const mm = adjustTransform3Matrix(local, ex, 2000); // overall exhaust transform as parent layer
+      const qt = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().fromArray(mm));
+      const dir = new THREE.Vector3(-1, 0.02, 0).applyQuaternion(qt).normalize();
+      return { name: 'CustomExhaust_' + (idx + 1), matrix: mm, dir };
+    });
+    exDirs = exItems.map((e) => ({ p: [e.matrix[12], e.matrix[13], e.matrix[14]], d: e.dir.toArray() }));
+    bfItems = exItems;
+  } else {
+    exItems = exRed ? fl.lists.exhaust.map((e) => ({ name: e.name, matrix: adjustTransform3Matrix(e.matrix, ex, 2000) })) : rawL(fl.lists.exhaust);
+    bfItems = exRed ? fl.lists.backfire.map((e) => ({ name: e.name, matrix: adjustTransform3Matrix(e.matrix, ex, 2000) })) : rawL(fl.lists.backfire);
+  }
   const ugReady = !!ug.installed && Object.values(ug.zones).some(Boolean) && (fl.sources.underglow === 'socket' || ugRed);
   const exReady = !!ex.installed && (fl.sources.exhaust === 'socket' || exRed);
   return {
     sources: fl.sources, steeringBone: fl.steeringBone, bbox: fl.bbox,
     head, tail, reverse,
     underglow: { source: fl.sources.underglow, redundant: ugRed, missing: fl.sources.underglow === 'missing', ready: ugReady, items: ugItems },
-    exhaust: { source: fl.sources.exhaust, redundant: exRed, missing: fl.sources.exhaust === 'missing', ready: exReady, items: exItems, backfire: bfItems },
+    exhaust: { source: fl.sources.exhaust, redundant: exRed, missing: fl.sources.exhaust === 'missing', ready: exReady, items: exItems, backfire: bfItems, custom: !!customPorts, dirs: exDirs },
   };
 }
 
@@ -405,7 +571,8 @@ class Viewer {
     this.postCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
     this.compMat = new THREE.ShaderMaterial({
       uniforms: {
-        tDiffuse: { value: null }, tDepth: { value: null }, tGlass: { value: null }, tHistory: { value: null },
+        tDiffuse: { value: null }, tDepth: { value: null }, tGlass: { value: null }, tHistory: { value: null }, tBeam: { value: null },
+        uBeam: { value: 0 },
         uTexel: { value: new THREE.Vector2(1 / 800, 1 / 500) }, uSize: { value: new THREE.Vector2(800, 500) },
         uNear: { value: 0.05 }, uFar: { value: 160 },
         uAO: { value: 1 }, uAOStrength: { value: 1.2 }, uGlass: { value: 1 },
@@ -414,7 +581,8 @@ class Viewer {
       },
       vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
       fragmentShader: [
-        'uniform sampler2D tDiffuse; uniform sampler2D tDepth; uniform sampler2D tGlass; uniform sampler2D tHistory;',
+        'uniform sampler2D tDiffuse; uniform sampler2D tDepth; uniform sampler2D tGlass; uniform sampler2D tHistory; uniform sampler2D tBeam;',
+        'uniform float uBeam;',
         'uniform vec2 uTexel; uniform vec2 uSize; uniform float uNear; uniform float uFar;',
         'uniform float uAO; uniform float uAOStrength; uniform float uGlass; uniform float uTAA; uniform float uBlend; uniform float uHistoryOk;',
         'uniform float uAperture; uniform float uFocus;',
@@ -491,6 +659,11 @@ class Viewer {
         '    hist = clamp(hist, mn, mx);',
         '    finalCol = mix(hist, col, uBlend);',
         '  }',
+        '  if (uBeam > 0.001) {',
+        '    vec2 bt = uTexel * 1.6;',
+        '    vec3 bc = texture2D(tBeam, uv).rgb * 0.4 + texture2D(tBeam, uv + vec2(bt.x, bt.y)).rgb * 0.15 + texture2D(tBeam, uv + vec2(-bt.x, bt.y)).rgb * 0.15 + texture2D(tBeam, uv + vec2(bt.x, -bt.y)).rgb * 0.15 + texture2D(tBeam, uv + vec2(-bt.x, -bt.y)).rgb * 0.15;',
+        '    finalCol += bc * uBeam;',
+        '  }',
         '  gl_FragColor = vec4(finalCol, 1.0);',
         '}',
       ].join('\n'),
@@ -514,6 +687,7 @@ class Viewer {
     this.lightState = { head: false, tail: false, reverse: false, interior: false, underglow: false };
     this.lightColors = { head: '#f4f7ff', tail: '#ff2a1a', reverse: '#ffffff', interior: '#ffd8a8' };
     this.lightGroup = new THREE.Group(); this.lightGroup.name = 'lightFixtures';
+    this.beamGroup = new THREE.Group(); this.beamGroup.name = 'volumetricBeams';
     this.underglowGroup = new THREE.Group(); this.underglowGroup.name = 'underglow';
     this.fxGroup = new THREE.Group(); this.fxGroup.name = 'fx';
     this.particles = [];
@@ -529,6 +703,7 @@ class Viewer {
     this.carGroup.name = 'car';
     this.scene.add(this.carGroup);
     this.carGroup.add(this.lightGroup);
+    this.carGroup.add(this.beamGroup);
     this.carGroup.add(this.underglowGroup);
     this.carGroup.add(this.fxGroup);
     this.carGroup.add(this.particleGroup);
@@ -569,13 +744,17 @@ class Viewer {
 
     // environment shell: large inward-facing sphere with a vertical gradient
     this.backdropMat = new THREE.ShaderMaterial({
-      uniforms: { uTop: { value: new THREE.Color('#0b0f16') }, uBottom: { value: new THREE.Color('#1a2230') } },
+      uniforms: {
+        uTop: { value: new THREE.Color('#0b0f16') }, uBottom: { value: new THREE.Color('#1a2230') },
+        uFogColor: { value: new THREE.Color('#1a2633') }, uFogMix: { value: 0.0 },
+      },
       vertexShader: 'varying vec3 vDir; void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
       fragmentShader: [
-        'uniform vec3 uTop; uniform vec3 uBottom; varying vec3 vDir;',
+        'uniform vec3 uTop; uniform vec3 uBottom; uniform vec3 uFogColor; uniform float uFogMix; varying vec3 vDir;',
         'void main(){',
         '  float t = clamp(vDir.y * 0.5 + 0.5, 0.0, 1.0);',
         '  vec3 col = mix(uBottom, uTop, smoothstep(0.42, 0.92, t));',
+        '  col = mix(col, uFogColor, clamp(uFogMix, 0.0, 0.85));',
         '  gl_FragColor = vec4(col, 1.0);',
         '  #include <colorspace_fragment>',
         '}',
@@ -611,6 +790,20 @@ class Viewer {
     topPlate.receiveShadow = true;
     this.scene.add(topPlate);
 
+    // soft contact shadow under the car so it never looks like it is floating
+    this.contactShadow = new THREE.Mesh(
+      new THREE.PlaneGeometry(1, 1),
+      new THREE.MeshBasicMaterial({
+        map: this._contactShadowTexture(), color: 0xffffff, transparent: true, opacity: 0.92,
+        depthWrite: false, toneMapped: false,
+      })
+    );
+    this.contactShadow.rotation.x = -Math.PI / 2;
+    this.contactShadow.position.set(0, 0.015, 0);
+    this.contactShadow.renderOrder = 1;
+    this.contactShadow.visible = false;
+    this.scene.add(this.contactShadow);
+
     const ringMat = new THREE.MeshBasicMaterial({ color: 0xff5b1f, transparent: true, opacity: 0.85, toneMapped: false });
     const ring = new THREE.Mesh(new THREE.RingGeometry(3.26, 3.3, 128), ringMat);
     ring.rotation.x = -Math.PI / 2;
@@ -642,11 +835,11 @@ class Viewer {
 
   ENV_SHELLS() {
     return {
-      dark: { top: '#0b0f16', bottom: '#1a2230', ground: 0x0b0d11, groundR: 0.62, groundM: 0.3, podium: 0x151920, plate: 0x1a1e26, hemiSky: 0xd6e4ff, hemiGround: 0x2a1c12, hemiInt: 0.55, envInt: 1.08 },
-      dawn: { top: '#1b2740', bottom: '#d98e63', ground: 0x1a1412, groundR: 0.55, groundM: 0.25, podium: 0x211b1a, plate: 0x2a2220, hemiSky: 0xffd6b0, hemiGround: 0x2a1a12, hemiInt: 0.55, envInt: 0.95 },
-      day: { top: '#5f83ab', bottom: '#e6eef5', ground: 0x9aa3ad, groundR: 0.7, groundM: 0.15, podium: 0xb5bec8, plate: 0xc5ccd4, hemiSky: 0xffffff, hemiGround: 0x8a8f96, hemiInt: 0.9, envInt: 1.25 },
-      dusk: { top: '#2a1a35', bottom: '#d86a4a', ground: 0x1c1418, groundR: 0.55, groundM: 0.25, podium: 0x2a1e22, plate: 0x32252a, hemiSky: 0xffb27a, hemiGround: 0x1d1216, hemiInt: 0.58, envInt: 0.95 },
-      midnight: { top: '#04060c', bottom: '#131c32', ground: 0x05070a, groundR: 0.4, groundM: 0.35, podium: 0x0d1119, plate: 0x121722, hemiSky: 0x6b7cff, hemiGround: 0x05060a, hemiInt: 0.35, envInt: 0.55 },
+      dark: { top: '#0b0f16', bottom: '#1a2230', ground: 0x0b0d11, groundR: 0.62, groundM: 0.3, podium: 0x151920, plate: 0x1a1e26, hemiSky: 0xd6e4ff, hemiGround: 0x2a1c12, hemiInt: 0.55, envInt: 1.08, fog: '#1a2633' },
+      dawn: { top: '#1b2740', bottom: '#d98e63', ground: 0x1a1412, groundR: 0.55, groundM: 0.25, podium: 0x211b1a, plate: 0x2a2220, hemiSky: 0xffd6b0, hemiGround: 0x2a1a12, hemiInt: 0.55, envInt: 0.95, fog: '#8a6a63' },
+      day: { top: '#5f83ab', bottom: '#e6eef5', ground: 0x9aa3ad, groundR: 0.7, groundM: 0.15, podium: 0xb5bec8, plate: 0xc5ccd4, hemiSky: 0xffffff, hemiGround: 0x8a8f96, hemiInt: 0.9, envInt: 1.25, fog: '#cfd9e3' },
+      dusk: { top: '#2a1a35', bottom: '#d86a4a', ground: 0x1c1418, groundR: 0.55, groundM: 0.25, podium: 0x2a1e22, plate: 0x32252a, hemiSky: 0xffb27a, hemiGround: 0x1d1216, hemiInt: 0.58, envInt: 0.95, fog: '#6b4a55' },
+      midnight: { top: '#04060c', bottom: '#131c32', ground: 0x05070a, groundR: 0.4, groundM: 0.35, podium: 0x0d1119, plate: 0x121722, hemiSky: 0x6b7cff, hemiGround: 0x05060a, hemiInt: 0.35, envInt: 0.55, fog: '#0c1526' },
     };
   }
 
@@ -673,6 +866,17 @@ class Viewer {
       this.backdropMat.uniforms.uTop.value.set(env.top);
       this.backdropMat.uniforms.uBottom.value.set(env.bottom);
     }
+    const fd = Math.max(0, Math.min(1, Number.isFinite(Number(sc.fogDensity)) ? Number(sc.fogDensity) : 0.2));
+    const fogCol = new THREE.Color(env.fog || '#1a2633');
+    this.backdropMat.uniforms.uFogColor.value.copy(fogCol);
+    this.backdropMat.uniforms.uFogMix.value = fd * 0.34;
+    if (fd > 0.004) {
+      if (!this.scene.fog) this.scene.fog = new THREE.FogExp2(fogCol.getHex(), 0.0);
+      this.scene.fog.color.copy(fogCol);
+      this.scene.fog.density = fd * 0.22;
+    } else {
+      this.scene.fog = null;
+    }
     this.ground.material.color.setHex(env.ground);
     this.ground.material.roughness = env.groundR;
     this.ground.material.metalness = env.groundM;
@@ -680,7 +884,7 @@ class Viewer {
     this.plateMat.color.setHex(env.plate);
     this.hemi.color.setHex(env.hemiSky);
     this.hemi.groundColor.setHex(env.hemiGround);
-    this.hemi.intensity = isCustom ? Math.min(0.5, env.hemiInt) : env.hemiInt;
+    this.hemi.intensity = isCustom ? Math.min(0.28, env.hemiInt) : env.hemiInt;
     // studio lights
     while (this.studioGroup.children.length) this.studioGroup.remove(this.studioGroup.children[0]);
     const soft = Math.max(0, Math.min(3, Number(sc.shadowSoft) || 0));
@@ -714,7 +918,7 @@ class Viewer {
               else { cam.near = 0.3; cam.far = 40; }
               cam.updateProjectionMatrix();
             }
-            light.shadow.bias = -0.0005; light.shadow.normalBias = 0.03;
+            light.shadow.bias = -0.0003; light.shadow.normalBias = 0.018;
             light.shadow.radius = 2.5 + soft * 4.5;
             if ('blurSamples' in light.shadow) light.shadow.blurSamples = 10 + Math.round(soft * 4);
           }
@@ -723,7 +927,30 @@ class Viewer {
         this.studioGroup.add(light);
       });
     }
+    for (const bm of (this._beamMats || [])) { if (bm && bm.uniforms && bm.uniforms.uFog) bm.uniforms.uFog.value = fd; }
     this.scene.traverse((o) => { if (o.isMesh && o.material) { const ms = Array.isArray(o.material) ? o.material : [o.material]; ms.forEach((m) => { if (m) m.needsUpdate = true; }); } });
+  }
+
+  _contactShadowTexture() {
+    if (this._contactTex) return this._contactTex;
+    const SZ = 128;
+    const cv = document.createElement('canvas'); cv.width = cv.height = SZ;
+    const ctx = cv.getContext('2d');
+    const img = ctx.createImageData(SZ, SZ);
+    for (let y = 0; y < SZ; y++) {
+      const ny = ((y + 0.5) / SZ) * 2 - 1;
+      for (let x = 0; x < SZ; x++) {
+        const nx = ((x + 0.5) / SZ) * 2 - 1;
+        const d = Math.sqrt(nx * nx + ny * ny);
+        const a = Math.pow(Math.max(0, 1 - d), 1.35) * 0.9;
+        const i = (y * SZ + x) * 4;
+        img.data[i] = 0; img.data[i + 1] = 0; img.data[i + 2] = 0; img.data[i + 3] = Math.round(a * 255);
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    this._contactTex = new THREE.CanvasTexture(cv);
+    this._contactTex.colorSpace = THREE.NoColorSpace;
+    return this._contactTex;
   }
 
   _applyEnvironment(sc, env, isCustom) {
@@ -736,24 +963,34 @@ class Viewer {
       this.scene.backgroundIntensity = 1;
       return;
     }
-    const file = String(sc.envFile || '');
+    const rawFile = String(sc.envPath || sc.envFile || '').trim();
     const inten = Math.max(0.2, Math.min(3, Number(sc.envIntensity) || 1));
-    if (!file) { this._envFallback(env); return; }
+    if (!rawFile) { this._envFallback(env); return; }
+    const isPath = !!(sc.envPath || /[\\/]|^[A-Za-z]:/.test(rawFile));
+    const file = rawFile;
     if (st.file === file && (st.tex || st.loading)) {
       if (st.tex) { this.scene.environment = st.pmrem || this.roomEnv; this.scene.environmentIntensity = inten; this.scene.background = st.tex; this.scene.backgroundIntensity = inten; }
       return;
     }
     st.file = file; st.loading = true; const token = ++st.token;
     st.tex = null; st.pmrem = null;
-    const loader = new THREE.TextureLoader();
-    loader.load('/api/hdri/preview?name=' + encodeURIComponent(file), (tex) => {
-      if (token !== st.token) { tex.dispose(); return; }
+    fetch('/api/hdri/preview?' + (isPath ? ('path=' + encodeURIComponent(file)) : ('name=' + encodeURIComponent(file))) + '&v=hdr3').then((res) => {
+      if (!res.ok) throw new Error('HDR preview HTTP ' + res.status);
+      return res.arrayBuffer();
+    }).then((buf) => {
+      if (token !== st.token) return;
+      const parsed = parseRadianceHDR(buf);
+      const tex = new THREE.DataTexture(parsed.data, parsed.width, parsed.height, THREE.RGBAFormat, THREE.FloatType);
       tex.mapping = THREE.EquirectangularReflectionMapping;
-      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.colorSpace = THREE.LinearSRGBColorSpace;
+      tex.minFilter = THREE.LinearFilter; tex.magFilter = THREE.LinearFilter;
+      tex.wrapS = THREE.RepeatWrapping; tex.wrapT = THREE.ClampToEdgeWrapping;
+      tex.needsUpdate = true;
       const pm = new THREE.PMREMGenerator(this.renderer);
       let envTex = null;
       try { envTex = pm.fromEquirectangular(tex).texture; } catch (e) { console.error(e); }
       pm.dispose();
+      if (token !== st.token) { tex.dispose(); return; }
       st.tex = tex; st.pmrem = envTex; st.loading = false;
       this.scene.environment = envTex || this.roomEnv;
       this.scene.background = tex;
@@ -762,7 +999,7 @@ class Viewer {
       this.scene.environmentIntensity = i2; this.scene.backgroundIntensity = i2;
       this.backdrop.visible = false;
       this._histValid = false;
-    }, undefined, (err) => {
+    }).catch((err) => {
       if (token !== st.token) return;
       st.loading = false; st.tex = null; st.pmrem = null;
       console.error('custom env load failed', err);
@@ -785,7 +1022,7 @@ class Viewer {
     const rw = Math.max(64, Math.floor(w * dpr)), rh = Math.max(64, Math.floor(h * dpr));
     if (this.rt && this.rt.width === rw && this.rt.height === rh) return;
     const disposeRT = (t) => { if (!t) return; if (t.depthTexture) t.depthTexture.dispose(); t.dispose(); };
-    disposeRT(this.rt); disposeRT(this.glassRT); disposeRT(this.compRT[0]); disposeRT(this.compRT[1]);
+    disposeRT(this.rt); disposeRT(this.glassRT); disposeRT(this.compRT[0]); disposeRT(this.compRT[1]); disposeRT(this.beamRT);
     const dt = new THREE.DepthTexture(rw, rh);
     dt.format = THREE.DepthFormat; dt.type = THREE.UnsignedIntType;
     dt.minFilter = THREE.NearestFilter; dt.magFilter = THREE.NearestFilter;
@@ -801,9 +1038,12 @@ class Viewer {
       return t;
     };
     this.compRT = [mkComp(), mkComp()];
+    const bw = Math.max(64, rw >> 1), bh = Math.max(64, rh >> 1);
+    this.beamRT = new THREE.WebGLRenderTarget(bw, bh, { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, format: THREE.RGBAFormat, type: THREE.UnsignedByteType, depthBuffer: false });
+    this.beamRT.texture.colorSpace = THREE.NoColorSpace;
     this.compIdx = 0; this._histValid = false;
     const u = this.compMat.uniforms;
-    u.tDiffuse.value = this.rt.texture; u.tDepth.value = dt; u.tGlass.value = this.glassRT.texture;
+    u.tDiffuse.value = this.rt.texture; u.tDepth.value = dt; u.tGlass.value = this.glassRT.texture; u.tBeam.value = this.beamRT.texture;
     u.uTexel.value.set(1 / rw, 1 / rh); u.uSize.value.set(rw, rh);
     u.uNear.value = this.camera.near; u.uFar.value = this.camera.far;
   }
@@ -813,7 +1053,7 @@ class Viewer {
     const car = this.carGroup;
     const savedMeshes = [], savedVis = [];
     for (const ch of this.scene.children) { if (ch !== car) { savedVis.push([ch, ch.visible]); ch.visible = false; } }
-    for (const fg of [this.lightGroup, this.underglowGroup, this.fxGroup, this.particleGroup]) { savedVis.push([fg, fg.visible]); fg.visible = false; }
+    for (const fg of [this.lightGroup, this.beamGroup, this.underglowGroup, this.fxGroup, this.particleGroup]) { savedVis.push([fg, fg.visible]); fg.visible = false; }
     car.traverse((o) => {
       if (!o.isMesh) return;
       savedMeshes.push([o, o.material]);
@@ -853,6 +1093,30 @@ class Viewer {
     // glass mask pass (uses unjittered projection for stable edge sampling)
     if (this.aoEnabled || true) this._renderGlassMask();
     if (taaOn) { this.camera.clearViewOffset(); this.camera.updateProjectionMatrix(); }
+    // volumetric beams: dedicated additive pass at half res, soft-faded against scene depth
+    if (this.beamRT && this.beamGroup && this.beamGroup.children.length) {
+      const prevColor = r.getClearColor(new THREE.Color()), prevAlpha = r.getClearAlpha();
+      for (const bm of this._beamMats) {
+        if (!bm || !bm.uniforms) continue;
+        if (bm.uniforms.tDepth) bm.uniforms.tDepth.value = this.rt.depthTexture;
+        if (bm.uniforms.uNear) bm.uniforms.uNear.value = this.camera.near;
+        if (bm.uniforms.uFar) bm.uniforms.uFar.value = this.camera.far;
+        if (bm.uniforms.uBeamRes) bm.uniforms.uBeamRes.value.set(this.beamRT.width, this.beamRT.height);
+      }
+      const prevBg = this.scene.background;
+      this.scene.background = null; // background ignores camera layers; don't draw it into the beam buffer
+      this.camera.layers.set(2);
+      r.setRenderTarget(this.beamRT);
+      r.setClearColor(0x000000, 0);
+      r.clear();
+      r.render(this.scene, this.camera);
+      this.scene.background = prevBg;
+      r.setClearColor(prevColor, prevAlpha);
+      this.camera.layers.set(0);
+      u.uBeam.value = 1.0;
+    } else {
+      u.uBeam.value = 0.0;
+    }
     const p = (typeof S !== 'undefined' && S.photo) ? S.photo : null;
     const dof = !!(photoOn && p && Number(p.aperture) > 0.001);
     // camera change detection for TAA history weight
@@ -1059,28 +1323,49 @@ class Viewer {
     };
   }
 
+  _carbonTileUrl(cfg, kind) {
+    const c1 = cfg && cfg.color1 ? cfg.color1 : '#575757';
+    const c2 = cfg && cfg.color2 ? cfg.color2 : '#424242';
+    const t = Math.max(1, Math.min(128, Math.round(Number(cfg && cfg.tiles) || 11)));
+    const f = (cfg && cfg.finish) || 'gloss';
+    const w = (cfg && cfg.weave) || 'twill';
+    const k = kind === 'normal' ? 'n' : 'd';
+    // preview caps at 1024 for speed; export uses the configured texSize directly
+    const ps = Math.min(1024, Math.max(256, Math.round(Number(cfg && cfg.texSize) || 1024)));
+    return '/api/carbon-tex?c1=' + encodeURIComponent(c1) + '&c2=' + encodeURIComponent(c2) + '&t=' + t + '&s=' + ps + '&f=' + encodeURIComponent(f) + '&w=' + encodeURIComponent(w) + '&k=' + k + '&v=c10';
+  }
+
   _configurePaint(mat, p) {
     const type = PAINT_TYPE_LABELS[p.type] ? p.type : 'metallic';
+    const num = (v, fb) => (Number.isFinite(Number(v)) ? Number(v) : fb);
     mat.color.set(p.color || '#c0392b');
-    mat.metalness = p.metallic ?? 0.72;
-    mat.roughness = p.roughness ?? 0.27;
-    mat.clearcoat = p.clearcoat ?? 0.85;
-    mat.clearcoatRoughness = p.clearcoatRoughness ?? 0.06;
-    mat.sheen = 0; mat.sheenRoughness = 0.35; mat.iridescence = 0;
-    if (type === 'solid') {
-      mat.metalness = Math.min(mat.metalness, 0.12); mat.roughness = Math.max(mat.roughness, 0.38);
-      mat.clearcoat = Math.min(mat.clearcoat, 0.5);
-    } else if (type === 'pearl') {
-      mat.metalness = Math.min(mat.metalness, 0.5); mat.roughness = 0.24;
+    mat.metalness = Math.max(0, Math.min(1, num(p.metallic, 0.72)));
+    mat.roughness = Math.max(0.02, Math.min(1, num(p.roughness, 0.27)));
+    const cc = Math.max(0, Math.min(1, num(p.clearcoat, 0.85)));
+    const ccr = Math.max(0.01, Math.min(1, num(p.clearcoatRoughness, 0.06)));
+    mat.clearcoat = cc;
+    // thicker lacquer feel: sharper clear reflection, stronger environment mirror, slightly deeper base
+    mat.clearcoatRoughness = Math.max(0.012, ccr * 0.55);
+    mat.ior = 1.55;
+    mat.specularIntensity = 1.0;
+    mat.sheen = 0; mat.sheenRoughness = 0.35; mat.iridescence = 0; mat.iridescenceIOR = 1.4;
+    if (type === 'pearl') {
       mat.sheen = 1.0; mat.sheenRoughness = 0.28; mat.sheenColor.set(p.color2 || '#ffffff'); mat.iridescence = 0.25; mat.iridescenceIOR = 1.4;
-    } else if (type === 'matte') {
-      mat.metalness = 0.04; mat.roughness = Math.max(0.62, mat.roughness); mat.clearcoat = 0;
     } else if (type === 'chameleon') {
-      mat.metalness = Math.max(0.75, mat.metalness); mat.roughness = 0.2;
       mat.sheen = 1.0; mat.sheenRoughness = 0.22; mat.sheenColor.set(p.color2 || '#ffffff'); mat.iridescence = 0.65; mat.iridescenceIOR = 1.5;
     }
-    mat.envMapIntensity = 1.25;
-    mat.needsUpdate = true;
+    const flakeAllowed = (type === 'metallic' || type === 'pearl' || type === 'chameleon');
+    const flake = flakeAllowed ? Math.max(0, Math.min(1, num(p.flake, 0.5))) : 0;
+    const pf = mat.userData && mat.userData.paintFlake;
+    if (pf) {
+      pf.uFlake.value = flake * (type === 'pearl' ? 0.75 : 1.0);
+      pf.uFlakeSize.value = 1300 + Math.max(1, Math.min(24, num(p.flakeSize, 6))) * 100;
+      pf.uFlakeColor.value.set(p.color || '#ffffff').lerp(new THREE.Color('#ffffff'), 0.42);
+    }
+    if (mat.userData._paintType !== type) { mat.userData._paintType = type; mat.needsUpdate = true; }
+    mat.envMapIntensity = 1.22 + 0.38 * cc;
+    const baseCol = new THREE.Color(p.color || '#c0392b');
+    mat.color.copy(baseCol).multiplyScalar(1 - 0.045 * cc);
   }
 
   paintMaterial(name) {
@@ -1092,6 +1377,51 @@ class Viewer {
     }
     const mat = new THREE.MeshPhysicalMaterial({ color: new THREE.Color('#c0392b'), metalness: 0.72, roughness: 0.27, clearcoat: 0.85, clearcoatRoughness: 0.06, envMapIntensity: 1.25 });
     mat.name = name;
+    const pf = { uFlake: { value: 0 }, uFlakeSize: { value: 2400 }, uFlakeColor: { value: new THREE.Color('#ffffff') } };
+    mat.userData.paintFlake = pf;
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uFlake = pf.uFlake;
+      shader.uniforms.uFlakeSize = pf.uFlakeSize;
+      shader.uniforms.uFlakeColor = pf.uFlakeColor;
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\nvarying vec3 vFlakePos;')
+        .replace('#include <project_vertex>', 'vFlakePos = (modelMatrix * vec4(transformed, 1.0)).xyz;\n#include <project_vertex>');
+      let fs = shader.fragmentShader;
+      fs = fs.replace('#include <common>', '#include <common>\nuniform float uFlake; uniform float uFlakeSize; uniform vec3 uFlakeColor; varying vec3 vFlakePos;');
+      fs = fs.replace('#include <normal_fragment_maps>', [
+        '#include <normal_fragment_maps>',
+        'float flakeGlint = 0.0;',
+        'if (uFlake > 0.001) {',
+        '  // sand-grain metallic flakes: ~0.5 mm cells, clamped to >=1.4 px so distant grains',
+        '  // settle into a fine powder-like shimmer instead of noisy sub-pixel aliasing',
+        '  float pixW = max(max(fwidth(vFlakePos.x), fwidth(vFlakePos.y)), fwidth(vFlakePos.z));',
+        '  float fsize = min(uFlakeSize, 1.0 / max(pixW * 1.4, 1e-5));',
+        '  float lodFade = smoothstep(0.15, 0.9, fsize / uFlakeSize);',
+        '  vec3 fp = vFlakePos * fsize;',
+        '  vec3 cell = floor(fp);',
+        '  vec3 f3 = fract(fp) - 0.5;',
+        '  float h1 = fract(sin(dot(cell, vec3(127.1, 311.7, 74.7))) * 43758.5453);',
+        '  float h2 = fract(sin(dot(cell, vec3(269.5, 183.3, 246.1))) * 43758.5453);',
+        '  float h3 = fract(sin(dot(cell, vec3(113.5, 271.9, 124.6))) * 43758.5453);',
+        '  float sp = smoothstep(0.58, 0.97, h1);',
+        '  float dotMask = 1.0 - smoothstep(0.12, 0.5, length(f3));',
+        '  sp *= (0.45 + 0.55 * dotMask);',
+        '  vec3 jit = normalize(vec3(h2 - 0.5, h3 - 0.5, h1 - 0.5) + vec3(0.0001));',
+        '  normal = normalize(normal + jit * (0.02 + 0.07 * sp) * uFlake);',
+        '  flakeGlint = sp * mix(0.55, 1.0, lodFade);',
+        '}',
+      ].join('\n'));
+      fs = fs.replace('#include <opaque_fragment>', [
+        'if (uFlake > 0.001 && flakeGlint > 0.001) {',
+        '  vec3 vdG = normalize(vViewPosition);',
+        '  float vf = pow(clamp(1.0 - abs(dot(vdG, normal)), 0.0, 1.0), 1.6);',
+        '  outgoingLight += uFlakeColor * (flakeGlint * (0.03 + 0.38 * vf) * uFlake * 0.26);',
+        '}',
+        '#include <opaque_fragment>',
+      ].join('\n'));
+      shader.fragmentShader = fs;
+    };
+    mat.customProgramCacheKey = () => 'paintflake-v2';
     this.paintMats.set(name, mat);
     const p = (this.paintCfg && this.paintCfg[name]) || null;
     if (p) this._configurePaint(mat, p);
@@ -1124,8 +1454,12 @@ class Viewer {
     const gcolors = isGlass ? normGlassColors({ glassColors: opts.glassColors || {} }) : null;
     const anyCustomGlass = !!isGlass && !!(gcolors.front || gcolors.rear || gcolors.window);
     const plateTex = (opts.plateTex && opts.plateTex.url) ? opts.plateTex : null;
-    const alphaTile = (kind === 'alpha' && spec.alphaTileCandidate && this.alphaTileCfg && this.alphaTileCfg[name] && this.alphaTileCfg[name].enabled)
+    const alphaCfg = (kind === 'alpha' && spec.alphaTileCandidate && this.alphaTileCfg && this.alphaTileCfg[name])
       ? this.alphaTileCfg[name] : null;
+    const alphaTile = (alphaCfg && alphaCfg.enabled) ? alphaCfg : null;
+    const alphaUv = alphaCfg ? Math.max(0, Math.min(3, Number(alphaCfg.uv != null ? alphaCfg.uv : 0) || 0)) : null;
+    const carbonCfg = (kind === 'carbon') ? ((this.carbonTileCfg || {})[name] || (((this.manifest || {}).defaultConfig || {}).carbonTile || {})[name] || null) : null;
+    const carbonOn = !!(carbonCfg && carbonCfg.enabled !== false);
     const lightState = kind === 'light' ? (opts.lightState || null) : null;
     const lightActive = !!(lightState && (lightState.head || lightState.tail || lightState.reverse));
     const lightCols = (opts.lightColors && typeof opts.lightColors === 'object') ? opts.lightColors : {};
@@ -1135,7 +1469,9 @@ class Viewer {
     const keyParts = [name];
     if (isGlass) keyParts.push('gc:' + gcKey);
     if (plateTex) keyParts.push('pt:' + plateTex.id);
-    if (alphaTile) keyParts.push('at:' + alphaTile.tiles + ':' + alphaTile.size + ':' + (alphaTile.uv != null ? alphaTile.uv : 0));
+    if (alphaTile) keyParts.push('at:' + alphaTile.tiles + ':' + alphaTile.size + ':' + alphaUv);
+    else if (alphaCfg) keyParts.push('auv:' + alphaUv);
+    if (carbonOn) keyParts.push('cb:' + carbonCfg.tiles + ':' + (carbonCfg.color1 || '') + ':' + (carbonCfg.color2 || '') + ':' + (carbonCfg.finish || 'gloss') + ':' + (carbonCfg.weave || 'twill') + ':' + (carbonCfg.texSize || 1024) + ':' + (carbonCfg.uv != null ? carbonCfg.uv : 2));
     if (lightActive) keyParts.push('lg:' + [lightState.head ? 1 : 0, lightState.tail ? 1 : 0, lightState.reverse ? 1 : 0].join('') + ':' + (lightCols.head || '') + ':' + (lightCols.tail || '') + ':' + (lightCols.reverse || ''));
     if (interiorOn) keyParts.push('in:' + interiorColor);
     const cacheKey = keyParts.join('|');
@@ -1147,6 +1483,7 @@ class Viewer {
       if (tu.diffuse) maps.diffuse = tu.diffuse;
       if (tu.normal) maps.normal = tu.normal;
     }
+    if (carbonOn) { maps.carbon = this._carbonTileUrl(carbonCfg, 'diffuse'); maps.carbonN = this._carbonTileUrl(carbonCfg, 'normal'); }
     const uvSpec = spec.uv || {};
     const hooks = [];
     let customTintEntry = null;
@@ -1201,8 +1538,9 @@ class Viewer {
       if (lightActive) {
         const url = this._lightEmitUrl(spec, lightState, lightCols);
         if (url) {
-          const entry = this._tex(url, false, false, 0);
-          if (entry) { this._attachEmit(mat, entry, 2.4); }
+          const luv = Number(uvSpec.diffuse != null ? uvSpec.diffuse : 0);
+          const entry = this._tex(url, false, false, luv);
+          if (entry) { this._attachEmit(mat, entry, 1.0); }
         }
       }
     } else if (kind === 'alpha') {
@@ -1211,23 +1549,31 @@ class Viewer {
         roughness: spec.roughness == null ? 0.55 : spec.roughness,
         alphaTest: spec.alphaTest == null ? 0.35 : spec.alphaTest, side: THREE.DoubleSide, transparent: false,
       });
-      const auv = alphaTile ? (alphaTile.uv != null ? alphaTile.uv : 0) : null;
+      const auv = alphaUv;
       const d = load('diffuse', false, true, auv); if (d) mat._map = d;
       const n = load('normal', true, false, auv); if (n) mat._normal = n;
     } else if (kind === 'carbon') {
-      const hasTex = !!maps.carbonBase;
+      const gen = carbonOn ? maps.carbon : null;
+      const fd = CARBON_FINISH_DEFAULTS[(carbonCfg && carbonCfg.finish) || 'gloss'] || CARBON_FINISH_DEFAULTS.gloss;
       mat = new THREE.MeshPhysicalMaterial({
-        color: hasTex ? 0xffffff : new THREE.Color().setRGB(...(spec.baseColor || [0.035, 0.038, 0.043]), THREE.SRGBColorSpace),
-        metalness: hasTex ? 1.0 : (spec.metallic == null ? 0.5 : spec.metallic),
-        roughness: hasTex ? 1.0 : (spec.roughness == null ? 0.32 : spec.roughness),
-        clearcoat: spec.clearcoat == null ? 0.55 : spec.clearcoat,
-        clearcoatRoughness: spec.clearcoatRoughness == null ? 0.22 : spec.clearcoatRoughness,
-        envMapIntensity: 0.5,
+        color: gen ? 0xffffff : new THREE.Color().setRGB(...(spec.baseColor || [0.035, 0.038, 0.043]), THREE.SRGBColorSpace),
+        metalness: spec.metallic == null ? 0.8 : spec.metallic,
+        roughness: fd.roughness,
+        clearcoat: fd.clearcoat,
+        clearcoatRoughness: fd.clearcoatRoughness,
+        envMapIntensity: fd.clearcoat > 0.5 ? 1.25 : 1.0,
       });
-      if (hasTex) {
-        const cb = load('carbonBase', false, false); if (cb) mat._map = cb;
-        const cr = load('carbonRough', true, false); if (cr) mat._rough = cr;
-        const cm = load('carbonMetal', true, false); if (cm) mat._metal = cm;
+      if (gen) {
+        const tCount = Math.max(1, Math.min(128, Math.round(Number(carbonCfg && carbonCfg.tiles) || 11)));
+        const setRep = (e) => {
+          const apply = (t2) => { t2.repeat.set(tCount, tCount); t2.needsUpdate = true; };
+          if (e.tex) apply(e.tex); else e.cbs.push(apply);
+        };
+        const cuv = Number(carbonCfg && carbonCfg.uv != null ? carbonCfg.uv : 2) || 0;
+        const cb = load('carbon', false, false, cuv);
+        if (cb) { setRep(cb); mat._map = cb; }
+        const cn = load('carbonN', true, false, cuv);
+        if (cn) { setRep(cn); mat._normal = cn; mat.normalScale.set(fd.normal, fd.normal); }
       }
     } else {
       mat = new THREE.MeshStandardMaterial({
@@ -1245,7 +1591,11 @@ class Viewer {
       }
       if (interiorOn) {
         const url = this._interiorEmitUrl(spec, interiorColor);
-        if (url) { const entry = this._tex(url, false, false, 0); if (entry) this._attachEmit(mat, entry, 2.4); }
+        if (url) {
+          const iuv = Number(uvSpec.diffuse != null ? uvSpec.diffuse : 0);
+          const entry = this._tex(url, false, false, iuv);
+          if (entry) this._attachEmit(mat, entry, 2.0);
+        }
       }
     }
     const applyBase = () => {
@@ -1266,7 +1616,7 @@ class Viewer {
       const swapCustom = () => { mat._glassTint = customTintEntry; applyBase(); };
       if (customTintEntry.tex) swapCustom(); else customTintEntry.cbs.push(swapCustom);
     }
-    mat.name = anyCustomGlass ? `${name} (glass custom)` : (plateTex ? `${name} (${plateTex.id || 'tex'})` : (alphaTile ? `${name} (预平铺 ${alphaTile.tiles}×)` : name));
+    mat.name = anyCustomGlass ? `${name} (glass custom)` : (plateTex ? `${name} (${plateTex.id || 'tex'})` : (alphaTile ? `${name} (预平铺 ${alphaTile.tiles}×)` : (alphaCfg ? `${name} (UV${alphaUv})` : (carbonOn ? `${name} (碳纤 ${carbonCfg.tiles}×)` : name))));
     this.matCache.set(cacheKey, mat);
     return mat;
   }
@@ -1291,6 +1641,10 @@ class Viewer {
         if (!o.isMesh) return;
         const g = o.geometry;
         if (!g || !g.attributes || !g.attributes.position) return;
+        // Game glTF ships legacy TANGENT data that does not match our UV2 carbon / custom UV
+        // channels. Three would then use USE_TANGENT and produce faceted triangle shading;
+        // dropping it makes the renderer derive a per-pixel tangent frame from the actual UV.
+        if (g.attributes.tangent) g.deleteAttribute('tangent');
         const idx = g.index ? g.index.count : g.attributes.position.count;
         tris += Math.floor(idx / 3);
         const mname = (o.material && o.material.name) || (o.material && o.material[0] && o.material[0].name) || '';
@@ -1391,6 +1745,7 @@ class Viewer {
     if (kind === 'detail' && gspec.interiorEmissive) mesh.userData.interiorMatName = entry.matName;
     if (kind === 'paint') mesh.userData.paintMatName = entry.matName;
     if (kind === 'alpha' && gspec.alphaTileCandidate) mesh.userData.alphaMatName = entry.matName;
+    if (kind === 'carbon') mesh.userData.carbonMatName = entry.matName;
     return mesh;
   }
 
@@ -1414,6 +1769,15 @@ class Viewer {
       if (!o.isMesh || !o.userData || !o.userData.alphaMatName) return;
       const nm = o.userData.alphaMatName;
       o.material = this.material(nm, {});
+    });
+    this.scene.updateMatrixWorld(true);
+  }
+
+  refreshCarbonMaterials() {
+    this.matCache.clear();
+    this.carGroup.traverse((o) => {
+      if (!o.isMesh || !o.userData || !o.userData.carbonMatName) return;
+      o.material = this.material(o.userData.carbonMatName, {});
     });
     this.scene.updateMatrixWorld(true);
   }
@@ -1507,6 +1871,7 @@ class Viewer {
     this.refreshLightMaterials();
     this._buildLightFixtures(cfg);
     this._buildUnderglow(cfg);
+    try { this._refreshExhaustReady(); } catch (e) {}
   }
 
   setLightState(st) {
@@ -1522,7 +1887,12 @@ class Viewer {
   _buildLightFixtures(cfg) {
     const g = this.lightGroup;
     while (g.children.length) g.remove(g.children[0]);
+    const bg = this.beamGroup;
+    while (bg.children.length) bg.remove(bg.children[0]);
     this._glowSprites = [];
+    this._headBlooms = [];
+    this._beamMats = [];
+    const fogVal = Math.max(0, Math.min(1, Number((this.sceneState || {}).fogDensity) || 0));
     const info = lightFixtureInfo(cfg);
     const ls = this.lightState || {};
     const cols = this.lightColors || {};
@@ -1540,90 +1910,152 @@ class Viewer {
         }
         dir.y -= 0.07; dir.normalize();
         // main projector beam
-        const sp = new THREE.SpotLight(hcol, 230, 50, 0.45, 0.72, 2);
-        sp.position.copy(pos).addScaledVector(dir, 0.04);
+        const sp = new THREE.SpotLight(hcol, 230, 50, 0.42, 0.9, 2);
+        sp.position.copy(pos).addScaledVector(dir, 0.05);
         const tgt = new THREE.Object3D(); tgt.position.copy(pos).addScaledVector(dir, 12);
         g.add(tgt); sp.target = tgt; g.add(sp);
         // wide low-intensity spill for a softer falloff around the beam
-        const spill = new THREE.SpotLight(hcol, 18, 16, 0.98, 1.0, 2);
-        spill.position.copy(pos).addScaledVector(dir, 0.05);
+        const spill = new THREE.SpotLight(hcol, 12, 16, 0.9, 1.0, 2);
+        spill.position.copy(pos).addScaledVector(dir, 0.06);
         const tgt2 = new THREE.Object3D(); tgt2.position.copy(pos).addScaledVector(dir, 6);
         g.add(tgt2); spill.target = tgt2; g.add(spill);
-        // volumetric shaft: soft fresnel edges, distance & look-along attenuation to avoid glare at the source
-        const beamLen = 7.0, beamRad = beamLen * Math.tan(0.45 * 0.5) * 0.98;
+        // volumetric shaft: elliptical soft cone with drifting mist density (no hard silhouette edges)
+        const bcfg = Object.assign({}, LIGHT_BEAM_DEFAULTS, (cfg && cfg.lights && cfg.lights.beam) || {});
+        const beamLen = 7.0;
+        const beamAngle = Math.max(8, Math.min(55, Number(bcfg.angle) || LIGHT_BEAM_DEFAULTS.angle));
+        const beamRatio = Math.max(0.35, Math.min(1.3, Number(bcfg.ratio) || LIGHT_BEAM_DEFAULTS.ratio));
+        const beamSource = Math.max(0.03, Math.min(0.4, (Number(bcfg.source) || LIGHT_BEAM_DEFAULTS.source) * 0.001));
+        const radH = beamLen * Math.tan(THREE.MathUtils.degToRad(beamAngle * 0.5)), radV = radH * beamRatio;
         if (!this._beamGeo) {
-          const bg = new THREE.ConeGeometry(1, 1, 36, 1, true);
+          // unit cylinder expanded into a truncated cone in the vertex shader (top radius set per layer)
+          const bg = new THREE.CylinderGeometry(1, 1, 1, 64, 16, true);
           bg.translate(0, -0.5, 0);
           this._beamGeo = bg;
         }
-        const bMat = new THREE.ShaderMaterial({
-          uniforms: {
-            uColor: { value: hcol.clone() }, uOpacity: { value: 0.18 },
-            uApex: { value: pos.clone() }, uDir: { value: dir.clone() },
-          },
-          vertexShader: [
-            'varying float vT; varying vec3 vWorld; varying vec3 vN;',
-            'void main(){',
-            '  vec3 p = position; vT = clamp(-p.y, 0.0, 1.0);',
-            '  vec4 wp = modelMatrix * vec4(p, 1.0); vWorld = wp.xyz;',
-            '  vN = normalize(mat3(modelMatrix) * normal);',
-            '  gl_Position = projectionMatrix * viewMatrix * wp;',
-            '}',
-          ].join('\n'),
-          fragmentShader: [
-            'uniform vec3 uColor; uniform float uOpacity; uniform vec3 uApex; uniform vec3 uDir;',
-            'varying float vT; varying vec3 vWorld; varying vec3 vN;',
-            'void main(){',
-            '  float t = clamp(vT, 0.0, 1.0);',
-            '  float along = pow(1.0 - t, 1.9) * smoothstep(0.0, 0.08, t);',
-            '  vec3 vd = normalize(cameraPosition - vWorld);',
-            '  float facing = pow(abs(dot(normalize(vN), vd)), 1.7);',
-            '  float distCam = length(cameraPosition - uApex);',
-            '  float nearFade = smoothstep(0.55, 2.4, distCam);',
-            '  vec3 toCam = normalize(cameraPosition - uApex);',
-            '  float alongLook = max(dot(toCam, uDir), 0.0);',
-            '  float glare = 1.0 - 0.95 * smoothstep(0.45, 0.96, alongLook);',
-            '  float streak = 0.86 + 0.14 * sin(vWorld.x * 21.0 + vWorld.z * 15.0 + vWorld.y * 9.0);',
-            '  float a = along * facing * uOpacity * nearFade * glare * streak;',
-            '  gl_FragColor = vec4(uColor * a, a);',
-            '}',
-          ].join('\n'),
-          transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, toneMapped: false,
-        });
-        const beam = new THREE.Mesh(this._beamGeo, bMat);
-        beam.position.copy(pos);
-        beam.scale.set(beamRad, beamLen, beamRad);
-        beam.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), dir);
-        beam.renderOrder = 3;
-        beam.frustumCulled = false;
-        g.add(beam);
+        const beamQ = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, -1, 0), dir);
+        const beamAxX = new THREE.Vector3(1, 0, 0).applyQuaternion(beamQ);
+        const beamAxZ = new THREE.Vector3(0, 0, 1).applyQuaternion(beamQ);
+        const beamSwap = Math.abs(beamAxX.y) > Math.abs(beamAxZ.y);
+        const mkBeam = (rxMul, lenMul, opacity, sharp) => {
+          const rx = radH * rxMul, rz = radV * rxMul;
+          const uTop = Math.max(0.015, beamSource / Math.max(0.05, rx));
+          const bMat = new THREE.ShaderMaterial({
+            uniforms: {
+              uColor: { value: hcol.clone() }, uOpacity: { value: opacity }, uFog: { value: fogVal },
+              uApex: { value: pos.clone() }, uDir: { value: dir.clone() }, uTime: { value: 0 }, uSharp: { value: sharp },
+              uTop: { value: uTop },
+              tDepth: { value: null }, uNear: { value: 0.05 }, uFar: { value: 160 }, uBeamRes: { value: new THREE.Vector2(400, 250) },
+            },
+            vertexShader: [
+              'uniform float uTop;',
+              'varying float vT; varying vec3 vWorld; varying vec3 vN; varying vec3 vViewPos; varying float vViewZ;',
+              'void main(){',
+              '  float t = clamp(-position.y, 0.0, 1.0); vT = t;',
+              '  vec3 p = position; p.xz *= mix(uTop, 1.0, t);',
+              '  vec4 wp = modelMatrix * vec4(p, 1.0); vWorld = wp.xyz;',
+              '  vec4 mv = modelViewMatrix * vec4(p, 1.0); vViewPos = mv.xyz; vViewZ = -mv.z;',
+              '  vN = normalize(normalMatrix * normal);',
+              '  gl_Position = projectionMatrix * mv;',
+              '}',
+            ].join('\n'),
+            fragmentShader: [
+              'uniform vec3 uColor; uniform float uOpacity; uniform float uFog; uniform vec3 uApex; uniform vec3 uDir; uniform float uTime; uniform float uSharp;',
+              'uniform sampler2D tDepth; uniform float uNear; uniform float uFar; uniform vec2 uBeamRes;',
+              'varying float vT; varying vec3 vWorld; varying vec3 vN; varying vec3 vViewPos; varying float vViewZ;',
+              'float hash31(vec3 p){ p = fract(p * 0.1031); p += dot(p, p.yzx + 33.33); return fract((p.x + p.y) * p.z); }',
+              'float vnoise(vec3 p){ vec3 i = floor(p); vec3 f = fract(p); f = f * f * (3.0 - 2.0 * f);',
+              '  float n000 = hash31(i), n100 = hash31(i + vec3(1.0,0.0,0.0)), n010 = hash31(i + vec3(0.0,1.0,0.0)), n110 = hash31(i + vec3(1.0,1.0,0.0));',
+              '  float n001 = hash31(i + vec3(0.0,0.0,1.0)), n101 = hash31(i + vec3(1.0,0.0,1.0)), n011 = hash31(i + vec3(0.0,1.0,1.0)), n111 = hash31(i + vec3(1.0,1.0,1.0));',
+              '  return mix(mix(mix(n000,n100,f.x), mix(n010,n110,f.x), f.y), mix(mix(n001,n101,f.x), mix(n011,n111,f.x), f.y), f.z); }',
+              'float fbm(vec3 p){ return 0.58 * vnoise(p) + 0.30 * vnoise(p * 2.07 + 13.1) + 0.12 * vnoise(p * 4.13 + 7.7); }',
+              'void main(){',
+              '  float t = clamp(vT, 0.0, 1.0);',
+              '  float ndv = abs(dot(normalize(vN), normalize(-vViewPos)));',
+              '  // soft volumetric body: bright through the middle, fades smoothly to zero at the silhouette',
+              '  float body = pow(smoothstep(0.0, 0.88, ndv), uSharp);',
+              '  // fade in from the lamp and dissolve toward the far end (no visible end cap)',
+              '  float along = smoothstep(0.0, 0.075, t) * pow(1.0 - t, 1.55) * (1.0 - smoothstep(0.58, 1.0, t));',
+              '  // drifting mist density (two scales, slowly animated)',
+              '  float n1 = fbm(vWorld * vec3(1.45, 1.05, 1.45) + vec3(uTime * 0.038, -uTime * 0.016, uTime * 0.026));',
+              '  float n2 = vnoise(vWorld * vec3(3.8, 2.3, 3.8) - vec3(uTime * 0.070, uTime * 0.042, 0.0));',
+              '  float wisp = n1 * 0.76 + n2 * 0.24;',
+              '  float density = 0.36 + 0.64 * smoothstep(0.20, 0.80, wisp);',
+              '  float distCam = length(cameraPosition - vWorld);',
+              '  float nearFade = smoothstep(0.45, 2.1, distCam);',
+              '  vec3 toCam = normalize(cameraPosition - uApex);',
+              '  float alongLook = max(dot(toCam, uDir), 0.0);',
+              '  float look = 1.0 - 0.25 * smoothstep(0.5, 0.98, alongLook);',
+              '  float haze = 0.68 + uFog * 2.3;',
+              '  float a = body * along * uOpacity * density * nearFade * look * haze;',
+              '  // soft intersection with the scene (car body / ground): fade instead of a hard clip line',
+              '  vec2 suv = gl_FragCoord.xy / uBeamRes;',
+              '  float sd = texture2D(tDepth, suv).x;',
+              '  float zz = sd * 2.0 - 1.0;',
+              '  float sceneZ = (2.0 * uNear * uFar) / (uFar + uNear - zz * (uFar - uNear));',
+              '  a *= smoothstep(0.0, 0.6, sceneZ - vViewZ);',
+              '  // per-pixel dither to hide 8-bit banding in the soft gradient',
+              '  float dth = (hash31(vec3(gl_FragCoord.xy, floor(uTime * 60.0))) - 0.5) / 255.0;',
+              '  a = clamp(a + dth * smoothstep(0.0, 0.05, a), 0.0, 1.0);',
+              '  vec3 col = mix(uColor * vec3(1.0, 0.98, 0.95), uColor * vec3(0.82, 0.90, 1.0), smoothstep(0.1, 0.95, t));',
+              '  gl_FragColor = vec4(col * a, a);',
+              '}',
+            ].join('\n'),
+            transparent: true, blending: THREE.AdditiveBlending, premultipliedAlpha: true, depthWrite: false, side: THREE.DoubleSide, toneMapped: false,
+          });
+          const beam = new THREE.Mesh(this._beamGeo, bMat);
+          beam.position.copy(pos);
+          beam.scale.set(beamSwap ? rz : rx, beamLen * lenMul, beamSwap ? rx : rz);
+          beam.quaternion.copy(beamQ);
+          beam.renderOrder = 3;
+          beam.frustumCulled = false;
+          beam.layers.set(2);
+          bg.add(beam);
+          this._beamMats.push(bMat);
+        };
+        // inner core beam + wide faint scattering haze
+        mkBeam(0.80, 0.92, 0.20, 1.65);
+        mkBeam(1.45, 1.15, 0.065, 0.95);
+        // headlight bloom: strong bloom when the lamp faces the camera, fades away obliquely
+        const mkBloom = (scale, opacity) => {
+          const sp = new THREE.Sprite(new THREE.SpriteMaterial({
+            map: this._glowTexture(), color: hcol.clone(), transparent: true, opacity: 0,
+            blending: THREE.AdditiveBlending, depthWrite: false, depthTest: false, toneMapped: false,
+          }));
+          const at = pos.clone().addScaledVector(dir, 0.055);
+          sp.position.copy(at); sp.scale.setScalar(scale); sp.renderOrder = 6;
+          g.add(sp);
+          this._headBlooms.push({ sprite: sp, pos: at, dir: dir.clone(), base: opacity });
+        };
+        mkBloom(0.15, 0.95);
+        mkBloom(0.46, 0.24);
       }
     }
-    // Taillights + reverse lights: point glow
-    const pointSet = (items, color, intensity, distance, scale, opacity) => {
+    // Taillights + reverse lights: light the surroundings only (no glow/bloom halo) — the emissive
+    // texture itself is normalised & bright so the lit lamp shapes read clearly.
+    const pointSet = (items, color, intensity, distance) => {
       for (const e of items) {
         const pos = this._fixtureWorldPos(e);
         const pl = new THREE.PointLight(new THREE.Color(color), intensity, distance, 2);
         pl.position.copy(pos); g.add(pl);
-        const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: this._glowTexture(), color: new THREE.Color(color), transparent: true, opacity, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false }));
-        sp.position.copy(pos); sp.scale.setScalar(scale); g.add(sp);
-        this._glowSprites.push({ sprite: sp, base: opacity, ref: pos.clone() });
       }
     };
     if (ls.tail && info.tail.ready) {
       let items = info.tail.items.filter((e) => /RearLight_[LR]|Light_L_01|Light_R_01/.test(e.name || ''));
       if (!items.length) items = info.tail.items.filter((e) => e.name !== 'TailCenter').slice(0, 2);
-      pointSet(items, cols.tail || '#ff2a1a', 5.5, 4.2, 0.26, 0.58);
+      pointSet(items, cols.tail || '#ff2a1a', 2.6, 3.8);
     }
     if (ls.reverse && info.reverse.ready) {
       let items = info.reverse.items.filter((e) => /RearLight_[LR]|TailCenter/.test(e.name || ''));
       if (!items.length) items = info.reverse.items.slice(0, 2);
-      pointSet(items, cols.reverse || '#ffffff', 3.0, 3.4, 0.16, 0.38);
+      pointSet(items, cols.reverse || '#ffffff', 1.8, 3.2);
     }
   }
 
   _tickGlowSprites() {
+    const tSec = performance.now() * 0.001;
+    for (const bm of (this._beamMats || [])) { if (bm && bm.uniforms && bm.uniforms.uTime) bm.uniforms.uTime.value = tSec; }
     const v = this._tmpV || (this._tmpV = new THREE.Vector3());
+    const d = this._tmpD || (this._tmpD = new THREE.Vector3());
     for (const gs of (this._glowSprites || [])) {
       const sp = gs.sprite;
       if (!sp || !sp.parent) continue;
@@ -1631,6 +2063,20 @@ class Viewer {
       const dist = this.camera.position.distanceTo(v);
       const f = THREE.MathUtils.smoothstep(dist, 0.3, 2.2);
       sp.material.opacity = gs.base * f;
+    }
+    const fogBoost = 1 + Math.max(0, Math.min(1, Number((this.sceneState || {}).fogDensity) || 0)) * 0.35;
+    for (const hb of (this._headBlooms || [])) {
+      const sp = hb.sprite;
+      if (!sp) continue;
+      d.copy(this.camera.position).sub(hb.pos);
+      const dist = Math.max(0.001, d.length());
+      d.multiplyScalar(1 / dist);
+      const dot = d.dot(hb.dir);
+      // bloom comes from the lamp shining towards the camera; oblique angles fade gradually
+      let k = Math.pow(Math.max(0, dot), 1.55) * fogBoost;
+      if (dist < 0.22) k *= Math.max(0, dist / 0.22);
+      sp.material.opacity = Math.max(0, Math.min(1, hb.base * k));
+      sp.visible = sp.material.opacity > 0.003;
     }
   }
 
@@ -1705,6 +2151,12 @@ class Viewer {
   }
 
   _exhaustDir(p, info) {
+    const dirs = (info && info.exhaust && info.exhaust.dirs) || [];
+    for (const d of dirs) {
+      if (Math.abs(p.x - d.p[0]) < 1e-3 && Math.abs(p.y - d.p[1]) < 1e-3 && Math.abs(p.z - d.p[2]) < 1e-3) {
+        return new THREE.Vector3(d.d[0], d.d[1], d.d[2]).normalize();
+      }
+    }
     const bx = (info && info.bbox) || { min: [-2.2, 0, -0.9], max: [2.2, 1.2, 0.9] };
     const cz = (bx.min[2] + bx.max[2]) * 0.5, halfW = Math.max(0.4, (bx.max[2] - bx.min[2]) * 0.5);
     const lat = Math.max(-1, Math.min(1, (p.z - cz) / halfW));
@@ -1972,7 +2424,7 @@ class Viewer {
   _clearCar() {
     while (this.carGroup.children.length) this.carGroup.remove(this.carGroup.children[0]);
     while (this.rigRoot.children.length) this.rigRoot.remove(this.rigRoot.children[0]);
-    for (const g of [this.lightGroup, this.underglowGroup, this.particleGroup, this.fxGroup]) {
+    for (const g of [this.lightGroup, this.beamGroup, this.underglowGroup, this.particleGroup, this.fxGroup]) {
       if (!g) continue;
       while (g.children.length) g.remove(g.children[0]);
       this.carGroup.add(g);
@@ -1996,6 +2448,7 @@ class Viewer {
     this.paintMats.clear();
     this.paintCfg = (m.defaultConfig && m.defaultConfig.paints) || null;
     this.alphaTileCfg = (m.defaultConfig && m.defaultConfig.alphaTile) || {};
+    this.carbonTileCfg = (m.defaultConfig && m.defaultConfig.carbonTile) || {};
     this.cfgRef = m.defaultConfig || null;
     this.lightState = { head: false, tail: false, reverse: false, interior: false, underglow: false };
     this.lightColors = { head: '#f4f7ff', tail: '#ff2a1a', reverse: '#ffffff', interior: '#ffd8a8' };
@@ -2028,6 +2481,7 @@ class Viewer {
     this.cfgRef = cfg;
     this.paintCfg = cfg.paints || null;
     this.alphaTileCfg = cfg.alphaTile || {};
+    this.carbonTileCfg = cfg.carbonTile || this.carbonTileCfg || {};
     this.lightState = Object.assign({ head: false, tail: false, reverse: false, interior: false, underglow: false },
       (typeof S !== 'undefined' && S.scene && S.scene.lights) ? S.scene.lights : (this.lightState || {}));
     if (cfg.lights) {
@@ -2193,6 +2647,13 @@ class Viewer {
     this.rigRoot.position.set(0, offsetY, 0);
     this.scene.updateMatrixWorld(true);
     const box = new THREE.Box3().setFromObject(this.carGroup);
+    if (this.contactShadow && !box.isEmpty()) {
+      const cs = box.getSize(new THREE.Vector3());
+      const cc = box.getCenter(new THREE.Vector3());
+      this.contactShadow.position.set(cc.x, 0.016, cc.z);
+      this.contactShadow.scale.set(Math.max(1.2, cs.x * 1.08), Math.max(0.8, cs.z * 1.55), 1);
+      this.contactShadow.visible = true;
+    }
     this.anim.active = !!this.anim.anim;
     if (this.anim.anim && this.anim.parsed) this.applyAnimationFrame(this.anim.time * this.anim.fps);
     else { this.doorStates = { L: null, R: null }; this.resetPose(); }
@@ -2513,17 +2974,20 @@ class Viewer {
     this.layers = [];
     this._composePose();
     if (this.onSlotsChange) this.onSlotsChange();
-    for (const st of steps) {
+    for (let i = 0; i < steps.length; i++) {
       if (token !== this._seqToken) return false;
-      const layer = await this.playLayer(st.anim, { key: 'seq', reverse: !!st.reverse, loop: false, speed: st.speed || 1, stopPrimary: false });
+      const st = steps[i];
+      // Keep every completed slot layer in the held pose so the next animation starts from
+      // the previous slot's end state instead of resetting to the rest pose.
+      const key = st.key || ('seq:' + i + ':' + Date.now());
+      const layer = await this.playLayer(st.anim, { key, reverse: !!st.reverse, loop: false, speed: st.speed || 1, stopPrimary: false });
       if (!layer) continue;
       if (token !== this._seqToken) return false;
       await new Promise((res) => { layer._resolve = res; if (!layer.playing) res(layer); });
       if (token !== this._seqToken) return false;
-      this.layers = this.layers.filter((L) => L !== layer);
       this._composePose();
     }
-    if (token === this._seqToken) { this.layers = []; this._composePose(); if (this.onSlotsChange) this.onSlotsChange(); }
+    if (token === this._seqToken) { this._composePose(); if (this.onSlotsChange) this.onSlotsChange(); }
     return true;
   }
   layerPlaying(key) { return !!(this.layers || []).find((L) => L.key === key && L.playing); }
@@ -2652,30 +3116,35 @@ class Viewer {
         if (d.abs) {
           bone.position.copy(d.t); bone.quaternion.copy(d.q); bone.scale.copy(rest.scale);
         } else {
-          bone.position.copy(rest.pos).add(d.t);
-          bone.quaternion.copy(d.q).multiply(rest.quat);
+          // Additive on top of the current pose (rest for the first track, previous held layers
+          // for sequential slots) so overlapping bones compose instead of snapping back to rest.
+          bone.position.add(d.t);
+          bone.quaternion.premultiply(d.q);
           bone.scale.copy(rest.scale);
         }
       }
     }
     if (this.rootRig && this.wheelRigs.length) {
       const entries = this.rootRig.entries;
-      const worlds = new Array(entries.length);
-      for (let i = 0; i < entries.length; i++) {
-        const e = entries[i];
-        let local = e.local;
-        const d = e.name ? samples.get(e.name) : null;
-        if (d) {
-          const dm = new THREE.Matrix4().compose(d.t, d.q, new THREE.Vector3(1, 1, 1));
-          local = d.abs ? dm : dm.multiply(e.local.clone());
+      const rootDriven = entries.some((e) => e.name && samples.has(e.name));
+      if (rootDriven) {
+        const worlds = new Array(entries.length);
+        for (let i = 0; i < entries.length; i++) {
+          const e = entries[i];
+          let local = e.local;
+          const d = e.name ? samples.get(e.name) : null;
+          if (d) {
+            const dm = new THREE.Matrix4().compose(d.t, d.q, new THREE.Vector3(1, 1, 1));
+            local = d.abs ? dm : dm.multiply(e.local.clone());
+          }
+          worlds[i] = e.parentPos >= 0 ? new THREE.Matrix4().multiplyMatrices(worlds[e.parentPos], local) : local.clone();
         }
-        worlds[i] = e.parentPos >= 0 ? new THREE.Matrix4().multiplyMatrices(worlds[e.parentPos], local) : local.clone();
-      }
-      for (const wr of this.wheelRigs) {
-        const info = this.rootRig.byName.get(wr.boneName);
-        const base = new THREE.Matrix4();
-        if (info) base.multiplyMatrices(worlds[info.orderPos != null ? info.orderPos : info.idx], info.restInv);
-        wr.baseMatrix = base;
+        for (const wr of this.wheelRigs) {
+          const info = this.rootRig.byName.get(wr.boneName);
+          const base = new THREE.Matrix4();
+          if (info) base.multiplyMatrices(worlds[info.orderPos != null ? info.orderPos : info.idx], info.restInv);
+          wr.baseMatrix = base;
+        }
       }
     }
   }
@@ -3172,6 +3641,37 @@ function normMountAdj(src, limitPos = 1500) {
   for (const k of ['rx', 'ry', 'rz']) o[k] = Math.max(-180, Math.min(180, num(s[k], 0)));
   o.scale = Math.max(0.4, Math.min(3.0, num(s.scale, 1)));
   return o;
+}
+
+function normLightAdj(src, limitPos = 1500) {
+  const s = (src && typeof src === 'object') ? src : {};
+  const o = normMountAdj(s, limitPos);
+  const sp = Number.isFinite(Number(s.spread)) ? Number(s.spread) : 0;
+  o.spread = Math.max(-1000, Math.min(1000, sp));
+  return o;
+}
+
+function spreadLightItems(items, spread) {
+  const sp = Math.max(-1000, Math.min(1000, Number(spread) || 0));
+  if (!items || items.length < 2 || Math.abs(sp) < 0.01) return items;
+  let zmin = Infinity, zmax = -Infinity;
+  for (const e of items) {
+    if (!e || !e.matrix) continue;
+    const z = Number(e.matrix[14]);
+    if (z < zmin) zmin = z;
+    if (z > zmax) zmax = z;
+  }
+  if (!(zmax > zmin)) return items;
+  const cz = (zmin + zmax) * 0.5;
+  const half = sp * 0.0005; // each lamp moves half of the total spacing change
+  return items.map((e) => {
+    if (!e || !e.matrix) return e;
+    const d = Number(e.matrix[14]) - cz;
+    if (Math.abs(d) < 1e-6) return e;
+    const m = new THREE.Matrix4().fromArray(e.matrix);
+    m.elements[14] += (d > 0 ? half : -half);
+    return { name: e.name, matrix: m.toArray() };
+  });
 }
 
 function normWheelManual(src, fb) {
@@ -3681,20 +4181,57 @@ function paintSectionHTML() {
     const meta = zones.find((x) => x.name === zn) || { label: i === 0 ? '主车漆' : '分区车漆', usedBy: [] };
     const typeOpts = Object.entries(PAINT_TYPE_LABELS).map(([k, v]) => `<option value="${k}" ${z.type === k ? 'selected' : ''}>${v}</option>`).join('');
     const two = z.type === 'pearl' || z.type === 'chameleon';
-    const rng = (field, label, lo, hi, step) => `<div class="fp-slider"><div class="slider-lab">${label}</div><input class="slider" type="range" data-paint-range="${field}" data-zone="${esc(zn)}" min="${lo}" max="${hi}" step="${step}" value="${z[field]}" style="--fill:${((z[field] - lo) / (hi - lo)) * 100}%" /><div class="fp-val" data-paint-val="${field}" data-zone="${esc(zn)}">${Number(z[field]).toFixed(2)}</div></div>`;
+    const rng = (field, label, lo, hi, step) => `<div class="fp-slider"><div class="slider-lab">${label}</div><input class="slider" type="range" data-paint-range="${field}" data-zone="${esc(zn)}" min="${lo}" max="${hi}" step="${step}" value="${Number.isFinite(Number(z[field])) ? Number(z[field]) : 0}" style="--fill:${((Number(z[field]) - lo) / (hi - lo)) * 100}%" /><div class="fp-val" data-paint-val="${field}" data-zone="${esc(zn)}">${Number(z[field] || 0).toFixed(2)}</div></div>`;
+    const showFlake = (z.type === 'metallic' || z.type === 'pearl' || z.type === 'chameleon');
     return `<div class="paint-zone" data-paint-zone="${esc(zn)}">
       <div class="paint-zone-head"><div class="paint-zone-name">${esc(meta.label)} <small>${esc(zn)}${meta.usedBy && meta.usedBy.length ? ' · ' + esc(meta.usedBy.join(' / ')) : ''}</small></div>${colorInputHTML('paints.' + zn + '.color', z.color, '主色')}</div>
       <div class="paint-zone-row"><span class="color-lab">漆型</span><select class="fp-select" data-paint-field="type" data-zone="${esc(zn)}">${typeOpts}</select>${two ? `<span class="color-lab">${z.type === 'pearl' ? '珠光色' : '变色副色'}</span>${colorInputHTML('paints.' + zn + '.color2', z.color2, '副色')}` : ''}</div>
       ${rng('clearcoat', '清漆强度', 0, 1, 0.01)}
       ${rng('metallic', '金属度', 0, 1, 0.01)}
       ${rng('roughness', '粗糙度', 0.02, 1, 0.01)}
+      ${showFlake ? rng('flake', '金属亮片', 0, 1, 0.01) : ''}
       ${i === 0 ? `<div class="paint-zone-row"><span class="color-lab">快捷色</span></div><div class="swatches" style="margin-top:2px">${swatches}</div>` : ''}
     </div>`;
   }).join('');
   return `<div class="section">
       <div class="section-head"><div><div class="section-title"><span class="idx">02</span>车漆颜色与类型</div></div><span class="fp-kv"><button class="link-btn" data-reset-paints="1">恢复默认</button><span class="paint-hex">${esc(String(S.cfg.paint).toUpperCase())}</span></span></div>
       ${cards}
-      <p class="section-note" style="margin-top:4px">支持纯色漆 / 金属漆 / 珠光漆 / 哑光漆 / 变色龙漆；珠光与变色龙可设第二种颜色（副色在掠射角度显现）。清漆强度可单独调整。一台车有多个 <code>carpaint</code> 材质时，每个材质对应一个独立漆区，可分别设色与漆型。</p>
+      <p class="section-note" style="margin-top:4px">支持纯色漆 / 金属漆 / 珠光漆 / 哑光漆 / 变色龙漆；默认色、类型、金属度、粗糙度与清漆强度会优先读取车辆 <code>Materials</code> 中对应车漆材质的设置，切换漆型时自动套用该漆型的默认清漆 / 金属度 / 粗糙度，随后可自由微调。金属漆带程序化金属亮片颗粒（强度可调），珠光与变色龙可设第二种颜色（掠射角显现）。一台车有多个 <code>carpaint</code> 材质时，每个材质对应独立漆区。</p>
+    </div>`;
+}
+
+function carbonSectionHTML() {
+  const mats = S.manifest.carbonTileMats || [];
+  if (!mats.length) return '';
+  const ct = ensureCarbonCfg();
+  const cards = mats.map((t) => {
+    const v = ct[t.mat] || { enabled: true, tiles: t.tiles || 11, texSize: t.texSize || 1024, uv: t.uv != null ? t.uv : 2, color1: t.color1 || '#575757', color2: t.color2 || '#424242', finish: t.finish || 'gloss', weave: t.weave || 'twill' };
+    const szOpts = [512, 1024, 2048, 4096].map((n) => `<option value="${n}" ${Number(v.texSize || 1024) === n ? 'selected' : ''}>${n} × ${n}</option>`).join('');
+    const uvOpts = [0, 1, 2, 3].map((u) => `<option value="${u}" ${Number(v.uv != null ? v.uv : 2) === u ? 'selected' : ''}>UV${u}${u === 2 ? '（默认）' : ''}</option>`).join('');
+    const finOpts = Object.keys(CARBON_FINISH_DEFAULTS).map((k) => `<option value="${k}" ${v.finish === k ? 'selected' : ''}>${CARBON_FINISH_DEFAULTS[k].label}</option>`).join('');
+    const wvOpts = Object.keys(CARBON_WEAVE_LABELS).map((k) => `<option value="${k}" ${v.weave === k ? 'selected' : ''}>${CARBON_WEAVE_LABELS[k]}</option>`).join('');
+    const finDef = CARBON_FINISH_DEFAULTS[t.finish] || CARBON_FINISH_DEFAULTS.gloss;
+    return `<div class="alpha-card" data-carbon-mat="${esc(t.mat)}">
+      <div class="alpha-card-head"><div><div class="alpha-mat-name">${esc(t.mat)}</div><div class="alpha-file">${esc(CARBON_WEAVE_LABELS[t.weave] || '随附 · 碳纤斜纹 1（经典）')} · 材质默认${esc(CARBON_FINISH_DEFAULTS[t.finish] ? CARBON_FINISH_DEFAULTS[t.finish].label : '亮光碳纤')} · 默认 ${esc(String(t.tiles || 11))}×${esc(String(t.tiles || 11))}</div></div>
+        <div class="fp-kv"><button class="link-btn" data-reset-carbon="${esc(t.mat)}">恢复默认</button><label class="switch"><input type="checkbox" data-carbon-toggle="${esc(t.mat)}" ${v.enabled ? 'checked' : ''}/><span class="track"></span></label></div></div>
+      ${v.enabled ? `<div class="fp-grid2" style="margin-top:5px">
+        <div class="fp-row"><span class="fp-lab">质感</span><select class="fp-select" data-carbon-finish="${esc(t.mat)}" style="flex:1;min-width:0">${finOpts}</select></div>
+        <div class="fp-row"><span class="fp-lab">编织</span><select class="fp-select" data-carbon-weave="${esc(t.mat)}" style="flex:1;min-width:0">${wvOpts}</select></div>
+      </div>
+      <div class="fp-slider"><div class="slider-lab">预平铺次数</div><input class="slider" type="range" data-carbon-range="tiles" data-carbon-mat="${esc(t.mat)}" min="1" max="128" step="1" value="${v.tiles}" style="--fill:${((v.tiles - 1) / 127) * 100}%"/><div class="fp-val" data-carbon-val="tiles" data-carbon-mat="${esc(t.mat)}">${v.tiles} × ${v.tiles}</div></div>
+      <div class="fp-grid2" style="margin-top:3px">
+        <div class="fp-row"><span class="fp-lab">导出分辨率</span><select class="fp-select" data-carbon-size="${esc(t.mat)}" style="flex:1;min-width:0">${szOpts}</select></div>
+        <div class="fp-row"><span class="fp-lab">UV 通道</span><select class="fp-select" data-carbon-uv="${esc(t.mat)}" style="flex:1;min-width:0">${uvOpts}</select></div>
+      </div>
+      ${CARBON_PROCEDURAL.includes(v.weave) ? `<div class="paint-zone-row"><span class="color-lab">碳纤主色</span>${colorInputHTML('carbonTile.' + t.mat + '.color1', v.color1, '碳纤亮部颜色')}<span class="color-lab">碳纤暗色</span>${colorInputHTML('carbonTile.' + t.mat + '.color2', v.color2, '碳纤暗部颜色')}</div>` : `<p class="section-note" style="margin:5px 0 0">使用随附原贴图配色与织纹；可调预平铺次数或切换到程序纹理后自定义主色。</p>`}` : ''}
+    </div>`;
+  }).join('');
+  return `<div class="section">
+      <div class="section-head"><div><div class="section-title"><span class="idx">06</span>碳纤维纹理</div></div><span class="paint-hex">${mats.length} 个材质</span></div>
+      <div class="slot-card">
+        ${cards}
+        <p class="section-note" style="margin-top:6px">工具箱已<b>附赠现成碳纤 / 凯夫拉贴图</b>（取自 CSR2 全局材质包的 <code>Carbons _ Kevlar</code> 全套 24 张贴图，原样收录在 <code>assets/carbon/csr2_source</code>）：<b>纹理</b>可选随附的碳纤斜纹 1 / 2、凯夫拉、哑光、亮光，或切回程序生成的 2×2 斜纹 / 1×1 平纹。随附贴图里的 <code>Material / MaterialOpacity</code> 并非传统法线，而是织纹浮雕遮罩——程序会读取它的 G 通道转成一条无缝法线贴图供预览与导出使用。按「预平铺次数」设置平铺/重复次数（1–128；随附纹理默认取车辆材质值的 2 倍；程序生成的 2×2 / 1×1 贴图本身含 16×16 密度织纹并已减弱法线强度）。每张卡片可设「导出分辨率」（512 / 1024 / 2048 / 4096，预览固定上限 1024 以保证流畅）与贴图采样 <b>UV 通道</b>（UV0–UV3，默认 UV2，和 Alpha 小贴图预平铺一样可自由选）；预览与 Blender 导出使用同一 UV 通道。<b>质感</b>可选亮光碳纤（清漆）/ 缎面 / 哑光，对应不同清漆强度、清漆粗糙度与底色粗糙度，默认按车辆材质 <code>ClearCoat / ClearCoatRoughness</code> 自动判断；预览与 Blender 导出共用同一套贴图与质感参数。</p>
+      </div>
     </div>`;
 }
 
@@ -3711,16 +4248,16 @@ function alphaTileHTML() {
     return `<div class="alpha-card" data-alpha-mat="${esc(t.mat)}">
       <div class="alpha-card-head"><div><div class="alpha-mat-name">${esc(t.mat)}</div><div class="alpha-file">${esc((t.diffuse || '').split('/').pop())}${t.normal ? ' + ' + esc(t.normal.split('/').pop()) : ''}</div></div>
         <div class="fp-kv"><button class="link-btn" data-reset-alpha="${esc(t.mat)}">恢复默认</button><label class="switch"><input type="checkbox" data-alpha-toggle="${esc(t.mat)}" ${v.enabled ? 'checked' : ''}/><span class="track"></span></label></div></div>
-      ${v.enabled ? `<div class="fp-slider"><div class="slider-lab">平铺次数</div><input class="slider" type="range" data-alpha-range="tiles" data-alpha-mat="${esc(t.mat)}" min="1" max="64" step="1" value="${v.tiles}" style="--fill:${((v.tiles - 1) / 63) * 100}%"/><div class="fp-val" data-alpha-val="tiles" data-alpha-mat="${esc(t.mat)}">${v.tiles} × ${v.tiles}</div></div>
+      ${v.enabled ? `<div class="fp-slider"><div class="slider-lab">平铺次数</div><input class="slider" type="range" data-alpha-range="tiles" data-alpha-mat="${esc(t.mat)}" min="1" max="64" step="1" value="${v.tiles}" style="--fill:${((v.tiles - 1) / 63) * 100}%"/><div class="fp-val" data-alpha-val="tiles" data-alpha-mat="${esc(t.mat)}">${v.tiles} × ${v.tiles}</div></div>` : ''}
       <div class="fp-row"><span class="fp-lab">贴图 UV 通道</span><select class="fp-select" data-alpha-uv="${esc(t.mat)}">${uvOpts}</select></div>
-      <div class="fp-row"><span class="fp-lab">最终贴图分辨率</span><select class="fp-select" data-alpha-size="${esc(t.mat)}">${opts}</select></div>` : ''}
+      ${v.enabled ? `<div class="fp-row"><span class="fp-lab">最终贴图分辨率</span><select class="fp-select" data-alpha-size="${esc(t.mat)}">${opts}</select></div>` : `<p class="section-note" style="margin-top:4px">预平铺已关闭：直接使用原始贴图，不重复、不改分辨率；上方「贴图 UV 通道」仍对该贴图（漫反射 / 法线）生效。</p>`}
     </div>`;
   }).join('');
   return `<div class="section">
-      <div class="section-head"><div><div class="section-title"><span class="idx">06</span>Alpha 小贴图预平铺</div></div><span class="paint-hex">${mats.length} 个材质</span></div>
+      <div class="section-head"><div><div class="section-title"><span class="idx">07</span>Alpha 小贴图预平铺</div></div><span class="paint-hex">${mats.length} 个材质</span></div>
       <div class="slot-card">
         ${cards}
-        <p class="section-note" style="margin-top:6px">检测到 <code>TEX_*Alpha_01</code> 这类重复图案小贴图（如进气格栅网格）。默认开启预平铺：漫反射（含透明通道）与法线贴图会一起平铺成一张 <code>平铺次数 × 平铺次数</code> 的大图（最多 64×64，默认 16×16），再按所选分辨率输出；可单独指定该贴图渲染到哪个 UV 通道（UV0–UV3）。预览与 Blender 导出使用同一张贴图和 UV 设置。若模型上不需要平铺可关闭。</p>
+        <p class="section-note" style="margin-top:6px">检测到 <code>TEX_*Alpha_01</code> 这类重复图案小贴图（如进气格栅网格）。默认开启预平铺：漫反射（含透明通道）与法线贴图会一起平铺成一张 <code>平铺次数 × 平铺次数</code> 的大图（最多 64×64，默认 16×16），再按所选分辨率输出；可单独指定该贴图渲染到哪个 UV 通道（UV0–UV3）。若模型上不需要平铺（例如某些贴图本身不重复、但使用了不同的 UV 通道）可关闭预平铺，关闭后<strong>仍可自由选择贴图 UV 通道</strong>。预览与 Blender 导出使用同一张贴图和 UV 设置。</p>
       </div>
     </div>`;
 }
@@ -3741,7 +4278,8 @@ function lightFixtureCardHTML(kind) {
       ${adjRowHTML(scope, o, 'dx', '前后偏移 X')}${adjRowHTML(scope, o, 'dy', '上下偏移 Y')}${adjRowHTML(scope, o, 'dz', '左右偏移 Z')}
       ${adjRowHTML(scope, o, 'rx', '旋转 X（俯仰）')}${adjRowHTML(scope, o, 'ry', '旋转 Y（偏航）')}${adjRowHTML(scope, o, 'rz', '旋转 Z（横滚）')}
       ${adjRowHTML(scope, o, 'scale', '整体缩放')}
-      <p class="section-note" style="margin-top:6px">偏移相对安装位（mm）；旋转按世界轴调整照射方向（度）；缩放影响灯具与光斑大小。头灯为投射光束，尾灯为发光体+光晕。</p></div>` : '';
+      ${adjRowHTML(scope, o, 'spread', '左右车灯间距')}
+      <p class="section-note" style="margin-top:6px">偏移相对安装位（mm）；旋转按世界轴调整照射方向（度）；缩放影响灯具与光斑大小；「左右车灯间距」为左右两灯的间距变化量（mm）：正值向外拉开、负值向内收拢（每个灯移动设定值的一半，总间距变化即设定值）。头灯为投射光束，尾灯为发光体+光晕。</p></div>` : '';
   return `<div class="light-card">
       <div class="light-card-head"><div class="light-card-title">${title} <small>${kind === 'head' ? '遮罩 R 通道 · 投射光束' : '遮罩 G 通道 · 自发光'}</small></div>
         <div class="fp-kv"><button class="link-btn" data-reset-light="${kind}">恢复默认</button><span class="fp-tag ${src === 'missing' ? 'warn' : 'ok'}">${src === 'missing' ? '冗余估算' : 'Socket'}</span>${colorInputHTML('lights.' + kind + '.color', o.color, title + '颜色')}</div></div>
@@ -3778,16 +4316,36 @@ function lightsSectionHTML() {
       <div class="fp-subhead" style="margin-top:10px"><span>分区独立调整（前 / 后 / 左 / 右）</span></div>
       <div class="ug-zones">${ugZoneCards}</div>
       <p class="section-note" style="margin-top:6px">底盘灯只显示地面柔光光晕与车身照射，不显示灯带本体。先勾选安装并选择发光位置；每个位置（前 / 后 / 左 / 右）都可独立调整偏移与长宽缩放，整体变换作为上层作用于所有分区。</p></div>`;
+  const exPorts = Array.isArray(ex.ports) ? ex.ports : [];
+  const exPortCards = exPorts.map((pt, i) => `<div class="ug-zone-card" data-exhaust-port="${esc(pt.id)}">
+      <div class="dims-head"><div class="dims-title">排气口 ${i + 1}<span>PORT ${i + 1}</span></div><div class="fp-kv"><button class="link-btn" data-exhaust-reset-port="${esc(pt.id)}">复位</button><button class="link-btn danger" data-exhaust-del="${esc(pt.id)}" title="移除此排气口">✕ 移除</button></div></div>
+      ${adjRowHTML('exPort:' + pt.id, pt, 'dx', '前后偏移 X')}${adjRowHTML('exPort:' + pt.id, pt, 'dy', '上下偏移 Y')}${adjRowHTML('exPort:' + pt.id, pt, 'dz', '左右偏移 Z')}
+      ${adjRowHTML('exPort:' + pt.id, pt, 'rx', '旋转 X')}${adjRowHTML('exPort:' + pt.id, pt, 'ry', '旋转 Y')}${adjRowHTML('exPort:' + pt.id, pt, 'rz', '旋转 Z')}
+    </div>`).join('');
   const exAdj = ex.redundant ? `<div class="dims-card" style="margin-top:8px">
-      <div class="dims-head"><div class="dims-title">排气位置 / 旋转 / 缩放<span>EXHAUST</span></div><button class="link-btn" id="resetExhaustAdj">复位调整</button></div>
+      <div class="dims-head"><div class="dims-title">排气位置 / 旋转 / 缩放（整体）<span>EXHAUST · GLOBAL</span></div><button class="link-btn" id="resetExhaustAdj">复位整体</button></div>
       ${adjRowHTML('exhaust', ex, 'dx', '前后偏移 X')}${adjRowHTML('exhaust', ex, 'dy', '上下偏移 Y')}${adjRowHTML('exhaust', ex, 'dz', '左右偏移 Z')}
       ${adjRowHTML('exhaust', ex, 'rx', '旋转 X')}${adjRowHTML('exhaust', ex, 'ry', '旋转 Y')}${adjRowHTML('exhaust', ex, 'rz', '旋转 Z')}
       ${adjRowHTML('exhaust', ex, 'sx', '缩放 X')}${adjRowHTML('exhaust', ex, 'sy', '缩放 Y')}${adjRowHTML('exhaust', ex, 'sz', '缩放 Z')}
-      <p class="section-note" style="margin-top:6px">未检测到排气安装位时默认按电动车处理（不安装排气、不冒烟、不回火）；开启冗余兼容并打开「安装排气」后可在估算位置手动安装、调整与调色。</p></div>` : '';
+      <div class="fp-subhead" style="margin-top:10px"><span>自定义排气口槽位（支持任意多个）</span><span class="fp-kv"><button class="fp-mini" data-exhaust-add="1">＋ 添加排气口</button>${exPorts.length ? '<button class="link-btn" data-exhaust-clear-ports="1">清空槽位</button>' : ''}</span></div>
+      ${exPorts.length ? `<div class="ug-zones">${exPortCards}</div>
+        <p class="fp-note" style="margin-top:5px">当前使用这 ${exPorts.length} 个自定义排气口（替代原车 / 估算位置），每个槽位可独立设置位置与气流方向角度；烟雾、回火与导出空物体都会使用这些位置。</p>` : `<p class="fp-note" style="margin-top:2px">还没有自定义槽位：当前使用${exSrc === 'socket' ? '原车排气管安装位' : '按车尾估算的默认排气位置'}。点击「＋ 添加排气口」可添加任意数量（最多 64 个）的排气口槽位，逐个设置位置与方向。</p>`}
+      <p class="section-note" style="margin-top:6px">未检测到排气安装位时默认按电动车处理（不安装排气、不冒烟、不回火）；开启冗余兼容并打开「安装排气」后可在估算位置手动安装、调整与调色。每个槽位坐标相对车尾底部估算中心：X 前后 / Y 上下 / Z 左右（毫米），旋转即尾气喷出方向（默认沿 -X 向后）。</p></div>` : '';
   return `<div class="section">
-      <div class="section-head"><div><div class="section-title"><span class="idx">07</span>灯光 / 底盘灯 / 排气</div></div><span class="paint-hex">场景开关在右上角</span></div>
+      <div class="section-head"><div><div class="section-title"><span class="idx">08</span>灯光 / 底盘灯 / 排气</div></div><span class="paint-hex">场景开关在右上角</span></div>
       ${lightFixtureCardHTML('head')}
       ${lightFixtureCardHTML('tail')}
+      ${(() => {
+        const bm = lc.beam || LIGHT_BEAM_DEFAULTS;
+        const row = (key, label, lo, hi, step, val, disp) => `<div class="fp-slider"><div class="slider-lab">${label}</div><input class="slider" type="range" data-cfg-range="lights.beam.${key}" min="${lo}" max="${hi}" step="${step}" value="${val}" style="--fill:${((val - lo) / (hi - lo)) * 100}%"/><div class="fp-val" data-cfg-val="lights.beam.${key}">${disp}</div></div>`;
+        return `<div class="light-card">
+        <div class="light-card-head"><div class="light-card-title">头灯光束形态 <small>源头半径 · 截面比例 · 扩散角度</small></div><button class="link-btn" data-reset-beam="1">恢复默认</button></div>
+        ${row('source', '源头半径', 30, 400, 5, bm.source, `${Math.round(bm.source)} mm`)}
+        ${row('ratio', '纵向 / 横向比例', 0.35, 1.3, 0.01, bm.ratio, `${Math.round(bm.ratio * 100)}%`)}
+        ${row('angle', '扩散角度', 8, 55, 1, bm.angle, `${Math.round(bm.angle)}°`)}
+        <p class="section-note" style="margin-top:6px">独立于冗余兼容设置：控制头灯体积光束在灯口处的源头半径（横向，mm）、截面纵向/横向比例（100% 为正圆截面）以及向前扩散的全角（度）。预览光束与 Blender 导出聚光灯角度共用该设置。</p>
+      </div>`;
+      })()}
       <div class="light-card">
         <div class="light-card-head"><div class="light-card-title">倒车灯 <small>TEX_Light_Mask B 通道</small></div>${colorInputHTML('lights.reverse.color', lc.reverse.color, '倒车灯颜色')}</div>
         <div class="light-card-head" style="margin-top:9px"><div class="light-card-title">内饰氛围灯 <small>复用 TEX_Details_INT_D · ARM.R 为遮罩</small></div><div class="fp-kv"><button class="link-btn" data-reset-lights-simple="1">恢复默认</button>${colorInputHTML('lights.interior.color', lc.interior.color, '内饰灯颜色')}</div></div>
@@ -3920,6 +4478,7 @@ function partsHTML() {
       ${slotHTML}
     </div>
     ${plateHTML}
+    ${carbonSectionHTML()}
     ${alphaTileHTML()}
     ${lightsSectionHTML()}`;
 }
@@ -4185,7 +4744,8 @@ function adjBounds(scope, key) {
   if (key === 'scale' || key === 'sx' || key === 'sy' || key === 'sz') return [20, 300];
   if (key === 'rx' || key === 'ry' || key === 'rz') return [-180, 180];
   const isUgScope = scope === 'underglow' || /^ug[A-Z]/.test(scope || '');
-  const lim = scope === 'spoiler' ? 1200 : (scope === 'lightHead' || scope === 'lightTail') ? 1000 : (isUgScope || scope === 'exhaust') ? 1500 : 400;
+  const isPort = /^exPort:/.test(scope || '');
+  const lim = scope === 'spoiler' ? 1200 : (scope === 'lightHead' || scope === 'lightTail') ? 1000 : (isUgScope || scope === 'exhaust' || isPort) ? 1500 : 400;
   return [-lim, lim];
 }
 
@@ -4198,7 +4758,7 @@ function adjRowHTML(scope, adj, key, label) {
   const v = Math.round(Math.max(lo, Math.min(hi, raw)));
   const fill = ((v - lo) / (hi - lo)) * 100;
   const unit = isPct ? '%' : (key[0] === 'r' ? '°' : 'mm');
-  const step = isPct ? 1 : (key[0] === 'r' ? 1 : (scope === 'spoiler' || scope === 'underglow' || scope === 'exhaust' ? 10 : 5));
+  const step = isPct ? 1 : (key[0] === 'r' ? 1 : (scope === 'spoiler' || scope === 'underglow' || scope === 'exhaust' || /^exPort:/.test(scope || '') ? 10 : 5));
   return `<div class="slider-row" style="margin-top:6px">
           <div class="slider-lab">${label}</div>
           <input class="slider" type="range" data-adj-scope="${scope}" data-adj-key="${key}" min="${lo}" max="${hi}" step="${step}" value="${v}" style="--fill:${fill}%" />
@@ -4330,6 +4890,11 @@ function onCfgColorInput(inp) {
     if (path === 'paints.' + Object.keys(S.cfg.paints)[0] + '.color') S.cfg.paint = hex;
     S.viewer.setPaints(S.cfg.paints, S.cfg.paint);
     S.viewer.setPaint(S.cfg.paint);
+  } else if (path.startsWith('carbonTile.')) {
+    ensureCarbonCfg();
+    if (S.viewer) { S.viewer.carbonTileCfg = S.cfg.carbonTile; }
+    clearTimeout(S._carbonTimer);
+    S._carbonTimer = setTimeout(() => { if (S.viewer) S.viewer.refreshCarbonMaterials(); }, 120);
   } else if (path.startsWith('lights.') || path === 'underglow.color' || path === 'exhaust.color') {
     ensureLightsCfg(); ensureUnderglowCfg(); ensureExhaustCfg();
     if (path === 'underglow.color' && S.cfg.underglow.installed) S.scene.lights.underglow = true;
@@ -4359,10 +4924,34 @@ function onCfgRangeInput(inp) {
   setPath(S.cfg, path, v);
   inp.style.setProperty('--fill', ((v - Number(inp.min)) / (Number(inp.max) - Number(inp.min)) * 100) + '%');
   const out = document.querySelector(`[data-cfg-val="${path}"]`);
-  if (out) out.textContent = (path === 'underglow.brightness' ? `${v.toFixed(2)}×` : String(v));
+  if (out) {
+    if (path === 'underglow.brightness') out.textContent = `${v.toFixed(2)}×`;
+    else if (path === 'lights.beam.source') out.textContent = `${Math.round(v)} mm`;
+    else if (path === 'lights.beam.ratio') out.textContent = `${Math.round(v * 100)}%`;
+    else if (path === 'lights.beam.angle') out.textContent = `${Math.round(v)}°`;
+    else out.textContent = String(v);
+  }
   S.viewer.syncLighting(S.cfg, S.scene.lights);
   S.presetId = null;
   updateMeta();
+}
+
+function onCarbonInput(inp) {
+  const mn = inp.dataset.carbonMat;
+  const field = inp.dataset.carbonRange || 'tiles';
+  ensureCarbonCfg();
+  if (!S.cfg.carbonTile[mn]) return;
+  if (field === 'tiles') {
+    const v = Math.max(1, Math.min(128, Math.round(Number(inp.value) || 1)));
+    S.cfg.carbonTile[mn].tiles = v;
+    inp.style.setProperty('--fill', ((v - 1) / 127 * 100) + '%');
+    const out = document.querySelector(`[data-carbon-val="tiles"][data-carbon-mat="${CSS.escape(mn)}"]`);
+    if (out) out.textContent = `${v} × ${v}`;
+  }
+  S.presetId = null; updateMeta();
+  if (S.viewer) { S.viewer.carbonTileCfg = S.cfg.carbonTile; }
+  clearTimeout(S._carbonTimer);
+  S._carbonTimer = setTimeout(() => { if (S.viewer) S.viewer.refreshCarbonMaterials(); }, 120);
 }
 
 function onAlphaRangeInput(inp) {
@@ -4460,6 +5049,10 @@ function adjTarget(scope) {
     return ug.zoneAdj[zn];
   }
   if (scope === 'exhaust') return ensureExhaustCfg();
+  if (/^exPort:/.test(scope || '')) {
+    const ex = ensureExhaustCfg();
+    return (ex.ports || []).find((x) => x.id === scope.slice(7)) || null;
+  }
   const p = ensurePlatesCfg();
   if (scope === 'plateFront') return p.frontAdj;
   if (scope === 'plateRear') return p.rearAdj;
@@ -4611,11 +5204,20 @@ async function onPanelClick(e) {
     S.viewer.setPaints(S.cfg.paints, S.cfg.paint); S.viewer.setPaint(S.cfg.paint);
     renderPanel(); updateMeta(); toast('车漆已恢复默认'); return;
   }
+  if (t.closest('[data-reset-beam]')) {
+    const lc = ensureLightsCfg();
+    lc.beam = Object.assign({}, LIGHT_BEAM_DEFAULTS);
+    S.presetId = null;
+    S.viewer.syncLighting(S.cfg, S.scene.lights);
+    renderPanel(); updateMeta();
+    if (S.settingsOpen) renderScenePanel();
+    return;
+  }
   if (t.closest('[data-reset-light]')) {
     const k = t.closest('[data-reset-light]').dataset.resetLight;
     const lc = ensureLightsCfg();
     const dfl = ((S.manifest.defaultConfig || {}).lights || {})[k] || {};
-    lc[k] = { color: hexOr(dfl.color, k === 'tail' ? '#ff2a1a' : '#f4f7ff'), redundant: typeof dfl.redundant === 'boolean' ? dfl.redundant : false, ...normMountAdj(dfl, 1500) };
+    lc[k] = { color: hexOr(dfl.color, k === 'tail' ? '#ff2a1a' : '#f4f7ff'), redundant: typeof dfl.redundant === 'boolean' ? dfl.redundant : false, ...normLightAdj(dfl, 1500) };
     S.presetId = null;
     S.viewer.syncLighting(S.cfg, S.scene.lights);
     renderPanel(); updateMeta();
@@ -4646,15 +5248,78 @@ async function onPanelClick(e) {
     renderPanel(); updateMeta();
     return;
   }
+  if (t.closest('[data-exhaust-add]')) {
+    const info = lightFixtureInfo(S.cfg);
+    const ex = ensureExhaustCfg();  // ensure after lightFixtureInfo (which re-initialises cfg objects)
+    if ((ex.ports || []).length >= 64) { toast('排气口槽位已达上限（64 个）', 'err'); return; }
+    ex.ports = ex.ports || [];
+    ex.ports.push(newExhaustPort());
+    ex.installed = true;
+    if (info.sources.exhaust === 'missing') ex.redundant = true;
+    S.presetId = null;
+    S.viewer.syncLighting(S.cfg, S.scene.lights);
+    renderPanel(); updateMeta();
+    if (S.settingsOpen) renderScenePanel();
+    toast(`已添加排气口 ${ex.ports.length}（在车尾基准点，可调位置 / 方向）`, 'ok');
+    return;
+  }
+  const exDel = t.closest('[data-exhaust-del]');
+  if (exDel) {
+    const ex = ensureExhaustCfg();
+    ex.ports = (ex.ports || []).filter((p) => p.id !== exDel.dataset.exhaustDel);
+    S.presetId = null;
+    S.viewer.syncLighting(S.cfg, S.scene.lights);
+    renderPanel(); updateMeta();
+    if (S.settingsOpen) renderScenePanel();
+    return;
+  }
+  const exRstP = t.closest('[data-exhaust-reset-port]');
+  if (exRstP) {
+    const ex = ensureExhaustCfg();
+    const pt = (ex.ports || []).find((p) => p.id === exRstP.dataset.exhaustResetPort);
+    if (pt) Object.assign(pt, normT3({}, 2000));
+    S.presetId = null;
+    S.viewer.syncLighting(S.cfg, S.scene.lights);
+    renderPanel(); updateMeta(); return;
+  }
+  if (t.closest('[data-exhaust-clear-ports]')) {
+    const ex = ensureExhaustCfg();
+    ex.ports = [];
+    S.presetId = null;
+    S.viewer.syncLighting(S.cfg, S.scene.lights);
+    renderPanel(); updateMeta();
+    if (S.settingsOpen) renderScenePanel();
+    toast('已清空自定义排气口，恢复默认排气位置');
+    return;
+  }
   if (t.closest('[data-reset-exhaust]')) {
     const de = ((S.manifest.defaultConfig || {}).exhaust) || {};
-    S.cfg.exhaust = { installed: !!de.installed, color: hexOr(de.color, '#ff7a1a'), redundant: de.redundant !== false, ...normT3(de, 2000) };
+    S.cfg.exhaust = { installed: !!de.installed, color: hexOr(de.color, '#ff7a1a'), redundant: de.redundant !== false, ...normT3(de, 2000), ports: [] };
     S.presetId = null;
     if (!S.cfg.exhaust.installed) { S.engineOn = false; S.viewer.setEngine(false); }
     S.viewer.syncLighting(S.cfg, S.scene.lights);
     renderPanel(); updateMeta();
     if (S.settingsOpen) renderScenePanel();
     return;
+  }
+  if (t.closest('[data-reset-carbon]')) {
+    const mn = t.closest('[data-reset-carbon]').dataset.resetCarbon;
+    const meta = (S.manifest.carbonTileMats || []).find((x) => x.mat === mn) || {};
+    const dm = ((S.manifest.defaultConfig || {}).carbonTile || {})[mn] || {};
+    ensureCarbonCfg();
+    S.cfg.carbonTile[mn] = {
+      enabled: true,
+      tiles: Number(dm.tiles || meta.tiles || 11),
+      texSize: Number(dm.texSize || meta.texSize || 1024),
+      uv: Number(dm.uv != null ? dm.uv : (meta.uv != null ? meta.uv : 2)),
+      color1: hexOr(dm.color1, hexOr(meta.color1, '#575757')),
+      color2: hexOr(dm.color2, hexOr(meta.color2, '#424242')),
+      finish: CARBON_FINISH_DEFAULTS[dm.finish] ? dm.finish : (CARBON_FINISH_DEFAULTS[meta.finish] ? meta.finish : 'gloss'),
+      weave: CARBON_WEAVE_LABELS[dm.weave] ? dm.weave : (CARBON_WEAVE_LABELS[meta.weave] ? meta.weave : (CARBON_FINISH_DEFAULTS[(dm.finish || meta.finish)] ? (dm.finish || meta.finish) : 'gloss') === 'matte' ? 'matte' : ((dm.finish || meta.finish) === 'satin' ? 'carbon2' : 'carbon1')),
+    };
+    S.presetId = null;
+    if (S.viewer) { S.viewer.carbonTileCfg = S.cfg.carbonTile; S.viewer.refreshCarbonMaterials(); }
+    renderPanel(); updateMeta(); return;
   }
   if (t.closest('[data-reset-alpha]')) {
     const mn = t.closest('[data-reset-alpha]').dataset.resetAlpha;
@@ -4670,7 +5335,7 @@ async function onPanelClick(e) {
   if (t.closest('#resetLightAdj_head') || t.closest('#resetLightAdj_tail')) {
     const lc = ensureLightsCfg();
     const k = t.closest('#resetLightAdj_head') ? 'head' : 'tail';
-    Object.assign(lc[k], normMountAdj({}, 1500));
+    Object.assign(lc[k], normLightAdj({}, 1500));
     S.presetId = null;
     S.viewer.syncLighting(S.cfg, S.scene.lights);
     renderPanel(); updateMeta(); rebuildAndUpdate(false);
@@ -4868,7 +5533,12 @@ function onPanelChange(e) {
     ensurePaintsCfg();
     const zn = t.dataset.zone;
     if (t.dataset.paintField === 'type' && PAINT_TYPE_LABELS[t.value]) {
-      S.cfg.paints[zn].type = t.value;
+      const td = PAINT_TYPE_DEFAULTS[t.value] || PAINT_TYPE_DEFAULTS.metallic;
+      const pz = S.cfg.paints[zn];
+      pz.type = t.value;
+      pz.metallic = td.metallic; pz.roughness = td.roughness;
+      pz.clearcoat = td.clearcoat; pz.clearcoatRoughness = td.clearcoatRoughness;
+      pz.flake = td.flake != null ? td.flake : 0;
       S.presetId = null;
       S.viewer.setPaints(S.cfg.paints, S.cfg.paint);
       renderPanel(); updateMeta();
@@ -4892,6 +5562,53 @@ function onPanelChange(e) {
     S.viewer.alphaTileCfg = S.cfg.alphaTile;
     S.viewer.refreshAlphaMaterials();
     return;
+  }
+  if (t.dataset && t.dataset.carbonFinish) {
+    ensureCarbonCfg();
+    const mn = t.dataset.carbonFinish;
+    S.cfg.carbonTile[mn].finish = CARBON_FINISH_DEFAULTS[t.value] ? t.value : 'gloss';
+    S.presetId = null;
+    if (S.viewer) { S.viewer.carbonTileCfg = S.cfg.carbonTile; S.viewer.refreshCarbonMaterials(); }
+    renderPanel(); updateMeta(); return;
+  }
+  if (t.dataset && t.dataset.carbonUv) {
+    ensureCarbonCfg();
+    const mn = t.dataset.carbonUv;
+    S.cfg.carbonTile[mn].uv = Math.max(0, Math.min(3, parseInt(t.value, 10) || 0));
+    S.presetId = null;
+    if (S.viewer) { S.viewer.carbonTileCfg = S.cfg.carbonTile; S.viewer.refreshCarbonMaterials(); }
+    updateMeta();
+    toast(`碳纤贴图 UV 通道已设为 UV${S.cfg.carbonTile[mn].uv}`, 'ok');
+    return;
+  }
+  if (t.dataset && t.dataset.carbonSize) {
+    ensureCarbonCfg();
+    const mn = t.dataset.carbonSize;
+    const szv = Math.max(256, Math.min(4096, Math.round(Number(t.value) || 1024)));
+    S.cfg.carbonTile[mn].texSize = szv;
+    S.presetId = null;
+    if (S.viewer) { S.viewer.carbonTileCfg = S.cfg.carbonTile; }
+    clearTimeout(S._carbonTimer);
+    S._carbonTimer = setTimeout(() => { if (S.viewer) S.viewer.refreshCarbonMaterials(); }, 120);
+    updateMeta();
+    toast(`碳纤导出分辨率已设为 ${szv}×${szv}（预览保持 ≤1024）`, 'ok');
+    return;
+  }
+  if (t.dataset && t.dataset.carbonWeave) {
+    ensureCarbonCfg();
+    const mn = t.dataset.carbonWeave;
+    S.cfg.carbonTile[mn].weave = CARBON_WEAVE_LABELS[t.value] ? t.value : 'carbon1';
+    S.presetId = null;
+    if (S.viewer) { S.viewer.carbonTileCfg = S.cfg.carbonTile; S.viewer.refreshCarbonMaterials(); }
+    renderPanel(); updateMeta(); return;
+  }
+  if (t.dataset && t.dataset.carbonToggle) {
+    ensureCarbonCfg();
+    const mn = t.dataset.carbonToggle;
+    S.cfg.carbonTile[mn].enabled = !!t.checked;
+    S.presetId = null;
+    if (S.viewer) { S.viewer.carbonTileCfg = S.cfg.carbonTile; S.viewer.refreshCarbonMaterials(); }
+    renderPanel(); updateMeta(); return;
   }
   if (t.dataset && t.dataset.alphaToggle) {
     ensureAlphaCfg();
@@ -5027,6 +5744,7 @@ function onPanelInput(e) {
   if (t.dataset && t.dataset.paintRange) { onPaintRangeInput(t); return; }
   if (t.dataset && t.dataset.cfgRange) { onCfgRangeInput(t); return; }
   if (t.dataset && t.dataset.alphaRange) { onAlphaRangeInput(t); return; }
+  if (t.dataset && t.dataset.carbonRange) { onCarbonInput(t); return; }
   if (t.dataset && t.dataset.adjKey) { onAdjSlider(t); return; }
   if (t.dataset && t.dataset.wmKey) { onWmSlider(t); return; }
   if (t.classList && t.classList.contains('glass-picker')) { setGlassColorLive(t.dataset.glass, t.value); return; }
@@ -5122,6 +5840,7 @@ async function loadPreset(id, opts = {}) {
   if (pc.exhaust && typeof pc.exhaust === 'object') S.cfg.exhaust = clone(pc.exhaust);
   if (pc.steer && typeof pc.steer === 'object') S.cfg.steer = clone(pc.steer);
   if (pc.alphaTile && typeof pc.alphaTile === 'object') S.cfg.alphaTile = clone(pc.alphaTile);
+  if (pc.carbonTile && typeof pc.carbonTile === 'object') S.cfg.carbonTile = clone(pc.carbonTile);
   ensureAllCfg();
   S.presetId = p.id; S.presetName = p.name;
   S.viewer.setPaints(S.cfg.paints, S.cfg.paint);
@@ -5221,7 +5940,7 @@ function renderExportForm() {
     <div class="anim-pills">${pills}</div>
     <label class="check-row"><input type="checkbox" id="expAnims" checked ${carAnims.length ? '' : 'disabled'} /><span>烘焙并附带车辆动画<small>车门、尾翼、DRS、灯光等 PSA 动画会转成 Blender Action，保留 30fps 关键帧。</small></span></label>
     <label class="check-row"><input type="checkbox" id="expCommon" ${commonCount ? '' : 'disabled'} /><span>附带通用展示动画（可选，${commonCount} 个）<small>来自 <code>Common/Animation</code>，例如车身怠速、舞蹈、直线加速等。会增加导出时间和文件体积。</small></span></label>
-    <label class="check-row"><input type="checkbox" id="expScene" checked /><span>附带预览场景设置<small>把当前场景外壳（暗棚 / 清晨 / 白昼 / 傍晚 / 午夜 / 自定义 EXR 环境）、棚灯（最多 3 盏）、阴影柔和度、车灯开关、底盘灯（分区）与排气位置一并写入 .blend。</small></span></label>
+    <label class="check-row"><input type="checkbox" id="expScene" checked /><span>附带预览场景设置<small>把当前场景外壳（暗棚 / 清晨 / 白昼 / 傍晚 / 午夜 / 自定义 EXR 环境）、雾气浓度、棚灯（最多 3 盏）、阴影柔和度、车灯开关、底盘灯（分区）与排气位置一并写入 .blend。</small></span></label>
     <label class="check-row"><input type="checkbox" id="expSteer" checked /><span>附带前轮转向角度<small>把「场景设置 → 前轮转向」的当前角度同步到导出工程的前轮与方向盘骨骼。</small></span></label>
     <label class="check-row"><input type="checkbox" id="expOpen" checked /><span>生成完成后自动打开 Blender 窗口<small>取消勾选则只保存 .blend，不启动 Blender。</small></span></label>
     <div class="alert info" style="margin:10px 0 0"><div><b>关于 LOD：</b>当前资源只导出了 LOD0 网格，<code>props.txt</code> 里的 <code>LODInfo</code> 只是引擎参数。因此 LOD1+ 将由 Blender 对 LOD0 外观件自动减面生成（55% / 28% / 12% / 5.5%），放在独立的隐藏集合里，可随时开关对比。</div></div>
@@ -5753,15 +6472,36 @@ function envCustomHTML(sc) {
     loadHdriList().then(() => { if (S.settingsOpen) renderScenePanel(); });
   }
   const files = S.hdriFiles || [];
-  const cur = sc.envFile || '';
-  const opts = files.length
-    ? files.map((f) => `<option value="${esc(f.name)}" ${cur === f.name ? 'selected' : ''}>${esc(f.name)} · ${(f.size / 1048576).toFixed(0)}MB</option>`).join('')
-    : `<option value="">下载文件夹里没有找到 EXR / HDR 文件</option>`;
+  const curPath = sc.envPath || '';
+  const curName = sc.envFile || '';
+  const norm = (p) => String(p || '').replace(/\\/g, '/').toLowerCase();
+  const curBase = (curPath || curName).split(/[\\/]/).pop();
+  let selected = null;
+  if (curPath) {
+    selected = files.find((f) => {
+      const fp = f.path || ((S.hdriDir || '') + '/' + f.name);
+      return norm(fp) === norm(curPath) || (f.name === curBase && norm((S.hdriDir || '') + '/' + f.name) === norm(curPath));
+    }) || null;
+  } else if (curName) {
+    selected = files.find((f) => f.name === curName || norm((S.hdriDir || '') + '/' + f.name) === norm(curName)) || null;
+  }
+  let opts = '';
+  if (!selected && curPath) opts += `<option value="${esc(curPath)}" selected>${esc(curPath.split(/[\\/]/).pop())} · 当前</option>`;
+  if (files.length) {
+    opts += files.map((f) => {
+      const v = f.path || f.name;
+      return `<option value="${esc(v)}" ${selected === f ? 'selected' : ''}>${esc(f.name)} · ${(f.size / 1048576).toFixed(0)}MB</option>`;
+    }).join('');
+  } else if (!opts) {
+    opts = `<option value="">${S.hdriError ? '扫描失败，请检查文件夹路径' : '该文件夹没有找到 EXR / HDR 文件'}</option>`;
+  }
+  const dirTxt = S.hdriDir || '';
   const inten = Number(sc.envIntensity) || 1;
   return `<div class="fp-subcard" style="margin-top:8px">
-    <div class="fp-row"><span class="fp-lab">环境贴图</span><div class="fp-kv" style="flex:1;justify-content:flex-end"><select class="fp-select" id="spEnvFile" style="max-width:190px;flex:1">${opts}</select><button class="fp-mini" id="spHdriRefresh" title="重新扫描下载文件夹">刷新</button></div></div>
+    <div class="fp-row"><span class="fp-lab">文件夹路径</span><div class="fp-kv" style="flex:1;min-width:0"><input class="fp-text" id="spEnvDir" type="text" value="${esc(dirTxt)}" placeholder="例如 D://HDR 或 C://Users//...//Downloads" spellcheck="false" style="flex:1;min-width:0"/><button class="fp-mini" id="spHdriUp" title="打开上一级文件夹" ${S.hdriParent ? '' : 'disabled'}>↑ 上级</button><button class="fp-mini" id="spHdriScan" title="扫描该文件夹中的 EXR / HDR 文件">扫描</button></div></div>
+    <div class="fp-row"><span class="fp-lab">环境贴图</span><div class="fp-kv" style="flex:1;min-width:0;justify-content:flex-end"><select class="fp-select" id="spEnvFile" style="flex:1;min-width:0;max-width:230px">${opts}</select><button class="fp-mini" id="spHdriPick" title="打开系统文件选择窗口，可挑选任意位置的 EXR / HDR">浏览选择…</button></div></div>
     <div class="fp-slider"><div class="slider-lab">环境亮度</div><input class="slider" type="range" data-scene-range="envIntensity" min="0.2" max="3" step="0.05" value="${inten}" style="--fill:${((inten - 0.2) / 2.8) * 100}%"/><div class="fp-val" data-scene-val="envIntensity">${inten.toFixed(2)}×</div></div>
-    <p class="fp-note" style="margin-top:4px">读取自系统「下载」文件夹（${esc((S.hdriDir || 'Downloads'))}）；首次选择时会用 Blender 生成 2K 预览并缓存，导出 Blender 工程时直接引用原始 EXR 作为世界环境。</p>
+    <p class="fp-note" style="margin-top:4px">不再局限于系统「下载」文件夹：可直接在上方输入任意文件夹路径并点「扫描」，或点「浏览选择…」在系统文件选择窗口中挑选任意位置的 <code>.exr</code> / <code>.hdr</code>。首次选择会用 Blender 生成 2K HDR 预览并缓存（保留高动态范围光照），导出 Blender 工程时直接引用原始 EXR / HDR 作为世界环境。</p>
   </div>`;
 }
 
@@ -5870,12 +6610,13 @@ function renderScenePanel() {
       </div>
       <label class="fp-mini" style="justify-content:space-between;padding:0 10px;gap:6px;margin-top:6px;width:100%" title="时间性抗锯齿：轻量、低开销，静止画面更干净，移动时自动降低历史权重避免拖影"><span>TAA 抗锯齿<small style="opacity:.6;margin-left:6px">轻量时间抗锯齿</small></span><input type="checkbox" id="spTAA" ${sc.taa ? 'checked' : ''}/></label>
       <div class="fp-slider" style="margin-top:8px"><div class="slider-lab">阴影柔和度</div><input class="slider" type="range" data-scene-range="shadowSoft" min="0" max="3" step="0.1" value="${sc.shadowSoft}" style="--fill:${((sc.shadowSoft) / 3) * 100}%"/><div class="fp-val" data-scene-val="shadowSoft">${Number(sc.shadowSoft).toFixed(1)}</div></div>
+      <div class="fp-slider"><div class="slider-lab">雾气浓度</div><input class="slider" type="range" data-scene-range="fogDensity" min="0" max="1" step="0.01" value="${Number(sc.fogDensity || 0).toFixed(2)}" style="--fill:${Number(sc.fogDensity || 0) * 100}%"/><div class="fp-val" data-scene-val="fogDensity">${Number(sc.fogDensity || 0).toFixed(2)}</div></div>
       <div class="fp-row"><span class="fp-lab">渲染精度</span><select class="fp-select" id="spRenderScale">${[0.5, 0.75, 1, 1.5, 2].map((v) => `<option value="${v}" ${Math.abs(sc.renderScale - v) < 0.01 ? 'selected' : ''}>${v}× ${v <= 0.75 ? '省电' : v <= 1 ? '标准' : '高清'}</option>`).join('')}</select></div>
       <div class="fp-row"><span class="fp-lab">场景外壳</span><div class="fp-grid5" style="margin-left:auto">${envs.map(([k, lbl]) => `<button class="fp-mini ${sc.env === k ? 'active' : ''}" data-env="${k}">${lbl}</button>`).join('')}<button class="fp-mini ${sc.env === 'custom' ? 'active' : ''}" data-env="custom" title="使用下载文件夹中的 EXR / HDR 环境贴图">自定义</button></div></div>
       ${sc.env === 'custom' ? envCustomHTML(sc) : ''}
       <div class="fp-row" style="margin-top:10px"><span class="fp-lab">棚灯（最多 3 盏）</span><div class="fp-kv"><label class="fp-mini" style="padding:0 10px;gap:5px"><input type="checkbox" id="spStudioOn" ${sc.studioOn ? 'checked' : ''}/>启用棚灯</label><button class="link-btn" id="spResetStudio">棚灯恢复默认</button></div></div>
       ${sc.studio.map((st, i) => studioCardHTML(st, i, sc.studioOn)).join('')}
-      <p class="fp-note">每个棚灯可单独开关、选择类型（平行光 / 点光 / 聚光 / 柔光面光）、颜色、亮度、位置与朝向目标；位置与目标坐标为预览场景坐标（米）。AO 为屏幕空间环境光遮蔽（亮处减弱、透过玻璃自动抑制并略微压暗内饰）；TAA 为轻量时间抗锯齿；阴影使用柔和阴影贴图，可用「阴影柔和度」调节软硬。自定义环境会读取 <code>下载</code> 文件夹里的 EXR / HDR 等距柱状投影贴图。</p>
+      <p class="fp-note">每个棚灯可单独开关、选择类型（平行光 / 点光 / 聚光 / 柔光面光）、颜色、亮度、位置与朝向目标；位置与目标坐标为预览场景坐标（米）。AO 为屏幕空间环境光遮蔽（亮处减弱、透过玻璃自动抑制并略微压暗内饰）；TAA 为轻量时间抗锯齿；阴影使用柔和阴影贴图，可用「阴影柔和度」调节软硬；雾气浓度会影响远景空气感与头灯丁达尔光束强度。自定义环境会读取 <code>下载</code> 文件夹里的 EXR / HDR 贴图，并保留其高动态范围光照信息用于车漆反射与环境照明。</p>
     </div>
 
     <div class="fp-sec">
@@ -6108,7 +6849,7 @@ function bindScenePanelEvents() {
       for (const sl of (S.animSlots || [])) {
         if (!sl.animId) continue;
         const anim = (S.availableAnims || []).find((a) => a.id === sl.animId);
-        if (anim) steps.push({ anim, reverse: !!sl.reverse });
+        if (anim) steps.push({ anim, reverse: !!sl.reverse, key: 'slot:' + sl.id });
       }
       if (!steps.length) { toast('请先为至少一个槽位选择动画', 'err'); return; }
       toast(`开始按槽位顺序连续播放 ${steps.length} 个动画…`, 'ok');
@@ -6131,9 +6872,46 @@ function bindScenePanelEvents() {
       S.scene.studio[i] = clone(defaultScene().studio[i]);
       applySceneChange(); renderScenePanel(); return;
     }
-    if (t.closest('#spHdriRefresh')) {
-      await loadHdriList(true);
-      renderScenePanel(); toast(`下载文件夹中找到 ${ (S.hdriFiles || []).length } 个环境贴图`, 'ok'); return;
+    if (t.closest('#spHdriScan')) {
+      const inp = document.querySelector('#spEnvDir');
+      const dir = inp ? inp.value.trim() : (S.hdriDir || '');
+      await loadHdriList(true, dir || null);
+      renderScenePanel();
+      if (S.hdriError) toast(S.hdriError, 'err');
+      else toast(`扫描到 ${(S.hdriFiles || []).length} 个 EXR / HDR 环境贴图`, 'ok');
+      return;
+    }
+    if (t.closest('#spHdriUp')) {
+      if (!S.hdriParent) return;
+      await loadHdriList(true, S.hdriParent);
+      renderScenePanel();
+      if (S.hdriError) toast(S.hdriError, 'err');
+      return;
+    }
+    if (t.closest('#spHdriPick')) {
+      if (S.hdriPicking) return;
+      S.hdriPicking = true;
+      toast('请在系统弹出的窗口中选择 EXR / HDR 环境贴图…', 'ok');
+      try {
+        const r = await api('/api/hdri/pick', { method: 'POST', body: JSON.stringify({ dir: S.hdriDir || '', path: S.scene.envPath || '' }) });
+        if (r && r.error) toast(r.error, 'err');
+        else if (r && r.path) {
+          S.scene.env = 'custom';
+          S.scene.envPath = r.path;
+          S.scene.envFile = r.name || '';
+          S.hdriPicking = false;
+          saveJson('nfs_garage_scene', S.scene);
+          await loadHdriList(true, r.dir || null);
+          if (S.viewer) S.viewer.applySceneState(S.scene);
+          renderScenePanel();
+          toast(`已选择环境贴图：${r.name || r.path}`, 'ok');
+          return;
+        }
+      } catch (e) {
+        toast('打开文件选择窗口失败：' + ((e && e.message) || e), 'err');
+      }
+      S.hdriPicking = false;
+      return;
     }
     if (t.closest('[data-light-all="off"]')) {
       S.scene.lights = { head: false, tail: false, reverse: false, interior: false, underglow: false };
@@ -6198,9 +6976,12 @@ function bindScenePanelEvents() {
     if (env) {
       S.scene.env = env.dataset.env;
       if (S.scene.env === 'custom') {
-        await loadHdriList();
-        if (!S.scene.envFile && S.hdriFiles && S.hdriFiles.length) S.scene.envFile = S.hdriFiles[0].name;
-        if (!S.scene.envFile) toast('下载文件夹里没有找到 EXR / HDR 环境贴图', 'err');
+        await loadHdriList(false, null);
+        if (!S.scene.envPath && !S.scene.envFile && S.hdriFiles && S.hdriFiles.length) {
+          S.scene.envPath = S.hdriFiles[0].path || S.hdriFiles[0].name;
+          S.scene.envFile = S.hdriFiles[0].name || '';
+        }
+        if (!S.scene.envPath && !S.scene.envFile) toast('未找到 EXR / HDR 环境贴图：可在场景面板中输入文件夹路径扫描，或点「浏览选择…」挑选任意文件', 'err');
       }
       applySceneChange(); renderScenePanel(); return;
     }
@@ -6225,6 +7006,13 @@ function bindScenePanelEvents() {
     if (ta) { S.theme.accent = ta.dataset.themeAccent; applyTheme(); if (S.viewer) S.viewer.accentRing.color.set(S.theme.accent); renderScenePanel(); return; }
     if (t.closest('[data-open-parts-tab]')) { closeScenePanel(); S.tab = 'parts'; renderPanel(); return; }
   });
+  panel.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && e.target && e.target.id === 'spEnvDir') {
+      e.preventDefault();
+      const b = panel.querySelector('#spHdriScan');
+      if (b) b.click();
+    }
+  });
   panel.addEventListener('input', (e) => {
     const t = e.target;
     if (t.dataset && t.dataset.sceneRange) {
@@ -6232,7 +7020,7 @@ function bindScenePanelEvents() {
       S.scene[key] = v;
       t.style.setProperty('--fill', ((v - Number(t.min)) / (Number(t.max) - Number(t.min)) * 100) + '%');
       const out = panel.querySelector(`[data-scene-val="${key}"]`);
-      if (out) out.textContent = key === 'envIntensity' ? `${v.toFixed(2)}×` : v.toFixed(1);
+      if (out) out.textContent = key === 'envIntensity' ? `${v.toFixed(2)}×` : (key === 'fogDensity' ? v.toFixed(2) : v.toFixed(1));
       clearTimeout(S._sceneApplyTimer);
       S._sceneApplyTimer = setTimeout(() => { applySceneChange(); }, 50);
       return;
@@ -6289,7 +7077,18 @@ function bindScenePanelEvents() {
     if (t.id === 'spShadows') { S.scene.shadows = !!t.checked; applySceneChange(); return; }
     if (t.id === 'spAO') { S.scene.ao = !!t.checked; applySceneChange(); return; }
     if (t.id === 'spTAA') { S.scene.taa = !!t.checked; applySceneChange(); return; }
-    if (t.id === 'spEnvFile') { S.scene.envFile = t.value; S.scene.env = 'custom'; applySceneChange(); return; }
+    if (t.id === 'spEnvFile') {
+      const v = String(t.value || '');
+      if (v) {
+        const isFull = /[\\/]|^[A-Za-z]:/.test(v);
+        S.scene.envPath = isFull ? v : ((S.hdriDir || '').replace(/[\\/]+$/, '') + '/' + v);
+        S.scene.envFile = v.split(/[\\/]/).pop();
+        S.scene.env = 'custom';
+        saveJson('nfs_garage_scene', S.scene);
+        applySceneChange();
+      }
+      return;
+    }
     if (t.dataset && t.dataset.slotAnim !== undefined) {
       const sl = (S.animSlots || []).find((x) => x.id === t.dataset.slotAnim);
       if (sl) { sl.animId = t.value; saveAnimSlots(); renderScenePanel(); }
@@ -6301,6 +7100,7 @@ function bindScenePanelEvents() {
       return;
     }
     if (t.id === 'spRenderScale') { S.scene.renderScale = Math.max(0.5, Math.min(2, parseFloat(t.value) || 1)); applySceneChange(); return; }
+    if (t.dataset && t.dataset.sceneRange) { applySceneChange(); return; }
     if (t.id === 'spStudioOn') { S.scene.studioOn = !!t.checked; applySceneChange(); renderScenePanel(); return; }
     if (t.dataset && t.dataset.studioField) {
       const i = Number(t.dataset.si), f = t.dataset.studioField;

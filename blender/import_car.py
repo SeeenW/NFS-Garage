@@ -377,11 +377,31 @@ def build_material(name, spec):
         set_in(b, "Metallic", metallic)
         set_in(b, "Roughness", roughness)
         set_in(b, ["Coat Weight", "Clearcoat"], clearcoat)
-        set_in(b, ["Coat Roughness", "Clearcoat Roughness"], float(spec.get("clearcoatRoughness", 0.06)))
-        set_in(b, "IOR", 1.5)
+        set_in(b, ["Coat Roughness", "Clearcoat Roughness"], max(0.012, float(spec.get("clearcoatRoughness", 0.06)) * 0.55))
+        set_in(b, "IOR", 1.55)
+        for _cand in ("Coat IOR", "Clearcoat IOR"):
+            try:
+                b.inputs[_cand].default_value = 1.55
+                break
+            except Exception:
+                pass
         mat.diffuse_color = (lin[0], lin[1], lin[2], 1.0)
         mat.metallic = metallic
         mat.roughness = roughness
+        flake = float(spec.get("paintFlake") or 0.0)
+        if flake > 0.01 and ptype in ("metallic", "pearl", "chameleon"):
+            try:
+                tc = nodes.new("ShaderNodeTexCoord")
+                vor = nodes.new("ShaderNodeTexVoronoi")
+                vor.inputs["Scale"].default_value = 78.0 + float(spec.get("paintFlakeSize") or 6.0) * 7.0
+                links.new(tc.outputs["Object"], vor.inputs["Vector"])
+                bump = nodes.new("ShaderNodeBump")
+                bump.inputs["Strength"].default_value = min(0.45, 0.12 + flake * 0.28)
+                bump.inputs["Distance"].default_value = 0.003
+                links.new(vor.outputs["Distance"], bump.inputs["Height"])
+                links.new(bump.outputs["Normal"], b.inputs["Normal"])
+            except Exception as e:
+                print("[garage] paint flake nodes warning:", e, flush=True)
         mat["paint_color"] = str(pcolor)
         mat["paint_type"] = str(ptype)
         if ptype in ("pearl", "chameleon"):
@@ -506,14 +526,25 @@ def build_material(name, spec):
 
     # ---- detail / wheel / carbon (base PBR) --------------------------------
     if kind == "carbon":
-        cb = tex_node("carbonBase", label="Carbon base (UV2)", fixed_file=files.get("carbonBase"))
+        cuv = int(uv_map_spec.get("carbonBase", 2) or 0)
+        cb = tex_node("carbonBase", non_color=False, label="Carbon base (UV%d)" % cuv, uv_channel=cuv, fixed_file=files.get("carbonBase"))
         if not cb and files.get("carbon"):
             tile = spec.get("carbonTile") or [1.0, 1.0]
-            cb = tex_node("carbon", label="Carbon 2x2 twill", uv_channel=2, mapping_scale=tile, fixed_file=files.get("carbon"))
+            cb = tex_node("carbon", label="Carbon weave (UV%d)" % cuv, uv_channel=cuv, mapping_scale=tile, fixed_file=files.get("carbon"))
         if cb:
             links.new(cb.outputs["Color"], b.inputs["Base Color"])
         else:
             set_in(b, "Base Color", base4)
+        cn = tex_node("carbonNormal", non_color=True, label="Carbon weave normal (UV%d)" % cuv, uv_channel=cuv,
+                      mapping_scale=(spec.get("carbonTile") or [1.0, 1.0]), fixed_file=files.get("carbonNormal"))
+        if cn:
+            try:
+                nmc = nodes.new("ShaderNodeNormalMap")
+                nmc.inputs["Strength"].default_value = 0.85
+                links.new(cn.outputs["Color"], nmc.inputs["Color"])
+                links.new(nmc.outputs["Normal"], b.inputs["Normal"])
+            except Exception as e:
+                print("[garage] carbon normal warning:", e, flush=True)
         cr = tex_node("carbonRough", non_color=True, label="Carbon roughness (UV2)")
         if cr:
             links.new(cr.outputs["Color"], b.inputs["Roughness"])
@@ -527,8 +558,8 @@ def build_material(name, spec):
         set_in(b, ["Coat Weight", "Clearcoat"], float(spec.get("clearcoat", 0.55)))
         set_in(b, ["Coat Roughness", "Clearcoat Roughness"], float(spec.get("clearcoatRoughness", 0.22)))
         mat.diffuse_color = (0.085, 0.09, 0.1, 1.0)
-        mat.metallic = 0.5
-        mat.roughness = 0.32
+        mat.metallic = float(spec.get("metallic", 0.5))
+        mat.roughness = float(spec.get("roughness", 0.32))
         return mat
 
     d = tex_node("diffuse")
@@ -1341,6 +1372,68 @@ def build(plan, blend_path):
     return result
 
 
+def add_fixture_reference_empties(plan):
+    """Create a dedicated collection of Empties preserving fixture transforms.
+
+    Includes head / tail / reverse light anchors, underglow anchors and exhaust ports
+    (including user-defined redundant exhaust slots), regardless of the includeScene option.
+    Each Empty keeps the full location / rotation / scale decomposed from the fixture matrix,
+    plus the original glTF-space matrix and role as custom properties.
+    """
+    fx = (plan or {}).get("fixtures") or {}
+    if not isinstance(fx, dict):
+        return
+    groups = [
+        ("head", "头灯位置"),
+        ("tail", "尾灯位置"),
+        ("reverse", "倒车灯位置"),
+        ("underglow", "底盘灯位置"),
+        ("exhaust", "排气口位置"),
+    ]
+    col = None
+    for key, label in groups:
+        items = fx.get(key) or []
+        if not isinstance(items, list):
+            continue
+        for i, e in enumerate(items):
+            if not isinstance(e, dict):
+                continue
+            mtx = e.get("matrix")
+            if not (isinstance(mtx, (list, tuple)) and len(mtx) >= 16):
+                continue
+            if col is None:
+                col = ensure_collection("06_位置参考（空物体）")
+            emp = bpy.data.objects.new("%s_%02d" % (label, i + 1), None)
+            emp.empty_display_type = "PLAIN_AXES"
+            emp.empty_display_size = 0.12
+            try:
+                gm = Matrix([[float(mtx[c * 4 + r]) for c in range(4)] for r in range(4)])
+                mb = C_GLTF2BL @ gm @ C_GLTF2BL.inverted()
+                loc, rot, sca = mb.decompose()
+                emp.location = loc
+                emp.rotation_mode = "QUATERNION"
+                emp.rotation_quaternion = rot
+                emp.scale = sca
+            except Exception as ex:
+                try:
+                    emp.location = gltf_point_to_bl([mtx[12], mtx[13], mtx[14]])
+                except Exception:
+                    pass
+                print("[garage] fixture empty transform warning:", ex, flush=True)
+            try:
+                emp["garage_role"] = key
+                emp["garage_fixture_name"] = str(e.get("name") or "")
+                emp["garage_gltf_matrix"] = [float(x) for x in mtx[:16]]
+                src = (fx.get("sources") or {}).get(key)
+                if src:
+                    emp["garage_source"] = str(src)
+                if key == "exhaust":
+                    emp["garage_custom"] = "CustomExhaust_" in str(e.get("name") or "")
+            except Exception:
+                pass
+            col.objects.link(emp)
+
+
 def setup_stage(scene, objs, plan=None):
     # compute bounds
     mn = Vector((1e9, 1e9, 1e9))
@@ -1357,6 +1450,12 @@ def setup_stage(scene, objs, plan=None):
     center = (mn + mx) * 0.5
     size = mx - mn
     radius = max(size.x, size.y, size.z, 1.0)
+
+    # Fixture / hardware reference empties in their own collection (independent of includeScene).
+    try:
+        add_fixture_reference_empties(plan)
+    except Exception as e:
+        print("[garage] fixture reference empties warning:", e, flush=True)
 
     # World
     world = bpy.data.worlds.new("Garage_World")
@@ -1449,11 +1548,11 @@ def setup_stage(scene, objs, plan=None):
 
 
 ENV_SHELLS_BL = {
-    "dark": {"top": "#0b0f16", "bottom": "#1a2230", "ground": "#0b0d11", "ground_rough": 0.62, "metal": 0.3, "world": 0.55},
-    "dawn": {"top": "#1b2740", "bottom": "#d98e63", "ground": "#1a1412", "ground_rough": 0.55, "metal": 0.25, "world": 0.55},
-    "day": {"top": "#5f83ab", "bottom": "#e6eef5", "ground": "#9aa3ad", "ground_rough": 0.7, "metal": 0.15, "world": 0.9},
-    "dusk": {"top": "#2a1a35", "bottom": "#d86a4a", "ground": "#1c1418", "ground_rough": 0.55, "metal": 0.25, "world": 0.58},
-    "midnight": {"top": "#04060c", "bottom": "#131c32", "ground": "#05070a", "ground_rough": 0.4, "metal": 0.35, "world": 0.35},
+    "dark": {"top": "#0b0f16", "bottom": "#1a2230", "ground": "#0b0d11", "ground_rough": 0.62, "metal": 0.3, "world": 0.55, "fog": "#1a2633"},
+    "dawn": {"top": "#1b2740", "bottom": "#d98e63", "ground": "#1a1412", "ground_rough": 0.55, "metal": 0.25, "world": 0.55, "fog": "#8a6a63"},
+    "day": {"top": "#5f83ab", "bottom": "#e6eef5", "ground": "#9aa3ad", "ground_rough": 0.7, "metal": 0.15, "world": 0.9, "fog": "#cfd9e3"},
+    "dusk": {"top": "#2a1a35", "bottom": "#d86a4a", "ground": "#1c1418", "ground_rough": 0.55, "metal": 0.25, "world": 0.58, "fog": "#6b4a55"},
+    "midnight": {"top": "#04060c", "bottom": "#131c32", "ground": "#05070a", "ground_rough": 0.4, "metal": 0.35, "world": 0.35, "fog": "#0c1526"},
 }
 
 
@@ -1562,6 +1661,27 @@ def apply_scene_from_plan(scene, plan, center, radius, mn):
                 n.inputs[1].default_value = float(env.get("world", 0.55))
                 break
 
+    # ---- optional scene fog: World volume scatter drives light shafts / Tyndall haze ----
+    fd = float(sc.get("fogDensity") or 0.0)
+    if fd > 0.004:
+        try:
+            wnt2 = world.node_tree if world and world.use_nodes else None
+            if wnt2 is not None:
+                wout2 = next((n for n in wnt2.nodes if n.type == "OUTPUT_WORLD"), None)
+                if wout2 is None:
+                    wout2 = wnt2.nodes.new("ShaderNodeOutputWorld")
+                flin = hex_to_linear(env.get("fog", "#1a2633"))
+                vol = wnt2.nodes.new("ShaderNodeVolumeScatter")
+                vol.inputs["Color"].default_value = (flin[0], flin[1], flin[2], 1.0)
+                vol.inputs["Density"].default_value = fd * 0.035
+                try:
+                    vol.inputs["Anisotropy"].default_value = 0.45
+                except Exception:
+                    pass
+                wnt2.links.new(vol.outputs[0], wout2.inputs["Volume"])
+        except Exception as e:
+            print("[garage] fog volume warning:", e, flush=True)
+
     # ---- backdrop sphere with vertical gradient (emission), skipped for custom env maps ----
     import bmesh
     if not custom_env:
@@ -1662,6 +1782,10 @@ def apply_scene_from_plan(scene, plan, center, radius, mn):
     # ---- car light fixtures (head spot beams, tail/reverse point glows) ----
     ls = (plan.get("lights") or {}).get("state") or {}
     lcols = (plan.get("lights") or {}).get("colors") or {}
+    _beam_cfg = ((plan.get("config") or {}).get("lights") or {}).get("beam") or {}
+    _beam_angle = max(8.0, min(55.0, float(_beam_cfg.get("angle", 25.0) or 25.0)))
+    _beam_src = max(0.03, min(0.4, float(_beam_cfg.get("source", 160.0) or 160.0) * 0.001))
+    _beam_ratio = max(0.35, min(1.3, float(_beam_cfg.get("ratio", 0.70) or 0.70)))
     def add_car_light(name, ltype, items, hexcol, energy, spot_deg=None, filter_re=None):
         for j, e in enumerate(items or []):
             if not e.get("matrix"):
@@ -1675,8 +1799,16 @@ def apply_scene_from_plan(scene, plan, center, radius, mn):
             ld.energy = energy; ld.color = (col[0], col[1], col[2])
             if ltype == "SPOT":
                 ld.spot_size = math.radians(spot_deg or 30); ld.spot_blend = 0.55
+                try: ld.shadow_soft_size = _beam_src
+                except Exception: pass
             lo = bpy.data.objects.new("%s_%d" % (name, j + 1), ld)
             lo.location = p
+            if ltype == "SPOT":
+                try:
+                    lo["garage_beam_source_mm"] = round(_beam_src * 1000.0, 1)
+                    lo["garage_beam_ratio"] = round(_beam_ratio, 3)
+                    lo["garage_beam_angle_deg"] = round(_beam_angle, 1)
+                except Exception: pass
             if ltype == "SPOT":
                 # headlights point along glTF +X (car forward) -> Blender -Y
                 dirv = Vector((0.0, -1.0, -0.08))
@@ -1686,7 +1818,7 @@ def apply_scene_from_plan(scene, plan, center, radius, mn):
         items = [e for e in (fx.get("head") or []) if re.search(r"Light_[LR]_01|FrontLight_[LR]", e.get("name") or "")]
         if not items:
             items = (fx.get("head") or [])[:2]
-        add_car_light("头灯_投射", "SPOT", items, lcols.get("head", "#f4f7ff"), 260.0, spot_deg=30)
+        add_car_light("头灯_投射", "SPOT", items, lcols.get("head", "#f4f7ff"), 260.0, spot_deg=_beam_angle)
     if ls.get("tail"):
         items = [e for e in (fx.get("tail") or []) if re.search(r"RearLight_[LR]|Light_[LR]_01", e.get("name") or "")]
         if not items:
@@ -1757,13 +1889,6 @@ def apply_scene_from_plan(scene, plan, center, radius, mn):
             lo.rotation_euler = (math.radians(180.0), 0.0, 0.0)
             col_stage.objects.link(lo)
 
-    # ---- exhaust positions as empties for reference ----
-    for k, e in enumerate((fx.get("exhaust") or [])[:2]):
-        emp = bpy.data.objects.new("排气位置_%d" % (k + 1), None)
-        emp.empty_display_size = 0.08
-        p = e.get("matrix") or [0] * 16
-        emp.location = gltf_point_to_bl([p[12], p[13], p[14]])
-        col_stage.objects.link(emp)
 
 
 def main():

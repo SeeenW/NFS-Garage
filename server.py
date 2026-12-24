@@ -30,7 +30,8 @@ from pathlib import Path
 
 import scanner
 from materials import (convert_texture, convert_derived, derive_glass, ensure_carbon_texture, CARBON_SRC,
-                       normalize_glass_colors, derive_light_emit, derive_interior_emit, derive_alpha_tile)
+                       normalize_glass_colors, derive_light_emit, derive_interior_emit, derive_alpha_tile,
+                       derive_carbon_texture, CARBON_FINISH_DEFAULTS, CARBON_FINISHES, CARBON_WEAVES)
 from scanner import derive_outer
 
 # When packaged as a PyInstaller executable, bundled read-only assets live in sys._MEIPASS
@@ -626,6 +627,7 @@ def sanitize_config(m, cfg):
             "roughness": round(_f(zs.get("roughness"), float(zd.get("roughness", 0.27)), 0.02, 1.0), 3),
             "clearcoat": round(_f(zs.get("clearcoat"), float(zd.get("clearcoat", 0.85)), 0.0, 1.0), 3),
             "clearcoatRoughness": round(_f(zs.get("clearcoatRoughness"), float(zd.get("clearcoatRoughness", 0.06)), 0.01, 1.0), 3),
+            "flake": round(_f(zs.get("flake"), float(zd.get("flake", 0.55 if ptype == "metallic" else 0.0)), 0.0, 1.0), 3),
         }
     out["paints"] = out_paints
     if zone_order:
@@ -642,12 +644,20 @@ def sanitize_config(m, cfg):
         if "redundant" in dd or "redundant" in sd:
             o["redundant"] = _bool_or(sd.get("redundant"), dd.get("redundant", False))
         if extra_adj:
-            o.update(scanner.normalize_mount_adj(sd if sd else dd, 1500.0))
+            has_adj = any(k in sd for k in ("dx", "dy", "dz", "rx", "ry", "rz", "scale", "spread"))
+            o.update(scanner.normalize_light_adj(sd if has_adj else dd, 1500.0))
         return o
 
     out["lights"] = {
         "head": _light_adj("head", True), "tail": _light_adj("tail", True),
         "reverse": _light_adj("reverse", False), "interior": _light_adj("interior", False),
+    }
+    db = dl.get("beam") if isinstance(dl.get("beam"), dict) else {}
+    sb = sl.get("beam") if isinstance(sl.get("beam"), dict) else {}
+    out["lights"]["beam"] = {
+        "source": round(_f(sb.get("source"), float(db.get("source", 160.0)), 30.0, 400.0), 1),
+        "ratio": round(_f(sb.get("ratio"), float(db.get("ratio", 0.70)), 0.35, 1.3), 3),
+        "angle": round(_f(sb.get("angle"), float(db.get("angle", 25.0)), 8.0, 55.0), 1),
     }
     du = d.get("underglow") if isinstance(d.get("underglow"), dict) else {}
     su = cfg.get("underglow") if isinstance(cfg.get("underglow"), dict) else {}
@@ -671,6 +681,15 @@ def sanitize_config(m, cfg):
         "redundant": _bool_or(se.get("redundant"), de.get("redundant", True)),
     }
     out_ex.update(_transform3_out(se, de))
+    _raw_ports = se.get("ports") if isinstance(se.get("ports"), list) else (de.get("ports") if isinstance(de.get("ports"), list) else [])
+    _ports = []
+    for _pi, _pp in enumerate(_raw_ports[:64]):
+        if not isinstance(_pp, dict):
+            continue
+        _tp = scanner.normalize_transform3(_pp, None, 2000.0)
+        _tp["id"] = str(_pp.get("id") or ("p%d" % (_pi + 1)))[:32]
+        _ports.append(_tp)
+    out_ex["ports"] = _ports
     out["exhaust"] = out_ex
     ds = d.get("steer") if isinstance(d.get("steer"), dict) else {}
     ss = cfg.get("steer") if isinstance(cfg.get("steer"), dict) else {}
@@ -691,6 +710,28 @@ def sanitize_config(m, cfg):
             "uv": int(round(_f(ss2.get("uv"), float(dd.get("uv", 0)), 0.0, 3.0))),
         }
     out["alphaTile"] = out_at
+    dcarbon = d.get("carbonTile") if isinstance(d.get("carbonTile"), dict) else {}
+    scarbon = cfg.get("carbonTile") if isinstance(cfg.get("carbonTile"), dict) else {}
+    out_carbon = {}
+    for mn in (m.get("carbonTileMats") or []):
+        mm = mn.get("mat")
+        if not mm:
+            continue
+        dd = dcarbon.get(mm) if isinstance(dcarbon.get(mm), dict) else {}
+        ss3 = scarbon.get(mm) if isinstance(scarbon.get(mm), dict) else {}
+        _dfin = dd.get("finish") or mn.get("finish") or "gloss"
+        _dwev = dd.get("weave") or mn.get("weave") or "twill"
+        out_carbon[mm] = {
+            "enabled": _bool_or(ss3.get("enabled"), dd.get("enabled", True)),
+            "tiles": int(round(_f(ss3.get("tiles"), float(dd.get("tiles", mn.get("tiles", 11))), 1.0, 128.0))),
+            "texSize": int(round(_f(ss3.get("texSize"), float(dd.get("texSize", mn.get("texSize", 1024))), 256.0, 4096.0))),
+            "uv": int(round(_f(ss3.get("uv"), float(dd.get("uv", mn.get("uv", 2))), 0.0, 3.0))),
+            "color1": _hex_or(ss3.get("color1"), _hex_or(dd.get("color1"), _hex_or(mn.get("color1"), "#575757"))),
+            "color2": _hex_or(ss3.get("color2"), _hex_or(dd.get("color2"), _hex_or(mn.get("color2"), "#424242"))),
+            "finish": ss3.get("finish") if ss3.get("finish") in CARBON_FINISHES else (_dfin if _dfin in CARBON_FINISHES else "gloss"),
+            "weave": ss3.get("weave") if ss3.get("weave") in CARBON_WEAVES else (_dwev if _dwev in CARBON_WEAVES else "carbon1"),
+        }
+    out["carbonTile"] = out_carbon
     return out
 
 
@@ -938,11 +979,28 @@ def _fixture_plan(m, cfg, front_opt, rear_opt, scene):
             out.append({"name": e.get("name"), "matrix": mt})
         return out
 
-    head_items = _adj(lists["head"], lc.get("head"), 1500.0) if head_red else _copy(lists["head"])
-    tail_items = _adj(lists["tail"], lc.get("tail"), 1500.0) if tail_red else _copy(lists["tail"])
+    head_items = scanner.apply_light_spread(_adj(lists["head"], lc.get("head"), 1500.0), (lc.get("head") or {}).get("spread")) if head_red else _copy(lists["head"])
+    tail_items = scanner.apply_light_spread(_adj(lists["tail"], lc.get("tail"), 1500.0), (lc.get("tail") or {}).get("spread")) if tail_red else _copy(lists["tail"])
     ug_items = _adj(lists["underglow"], ug, 2000.0, True) if ug_red else _copy(lists["underglow"])
-    ex_items = _adj(lists["exhaust"], ex, 2000.0, True) if ex_red else _copy(lists["exhaust"])
-    bf_items = _adj(lists["backfire"], ex, 2000.0, True) if ex_red else _copy(lists["backfire"])
+    custom_ports = ex.get("ports") if isinstance(ex.get("ports"), list) else []
+    custom_ports = [p for p in custom_ports[:64] if isinstance(p, dict)]
+    if ex_red and custom_ports:
+        bb = fx.get("bodyBbox") or {"min": [-2.2, 0, -0.9], "max": [2.2, 1.2, 0.9]}
+        _mn, _mx = bb["min"], bb["max"]
+        _sx, _sy = _mx[0] - _mn[0], _mx[1] - _mn[1]
+        _base = [_mn[0] + _sx * 0.015, _mn[1] + _sy * 0.22, (_mn[2] + _mx[2]) * 0.5]
+        ex_items = []
+        for _pi, _pt in enumerate(custom_ports):
+            _a = scanner.normalize_transform3(_pt, None, 2000.0)
+            _pos = [_base[0] + _a["dx"] * 0.001, _base[1] + _a["dy"] * 0.001, _base[2] + _a["dz"] * 0.001]
+            _anchor = scanner._anchor_cols(_pos, scale=(_a["sx"], _a["sy"], _a["sz"]),
+                                           quat=scanner._euler_xyz_quat(_a["rx"], _a["ry"], _a["rz"]))
+            _mt = scanner.transform3_matrix(_anchor, ex, 2000.0)
+            ex_items.append({"name": "CustomExhaust_%d" % (_pi + 1), "matrix": _mt})
+        bf_items = [{"name": e["name"], "matrix": list(e["matrix"])} for e in ex_items]
+    else:
+        ex_items = _adj(lists["exhaust"], ex, 2000.0, True) if ex_red else _copy(lists["exhaust"])
+        bf_items = _adj(lists["backfire"], ex, 2000.0, True) if ex_red else _copy(lists["backfire"])
     sl = (scene or {}).get("lights") if isinstance(scene, dict) else {}
     sl = sl if isinstance(sl, dict) else {}
     return {
@@ -962,7 +1020,8 @@ def _fixture_plan(m, cfg, front_opt, rear_opt, scene):
                           "color": ug.get("color", "#19e3ff"), "brightness": float(ug.get("brightness", 1.0)),
                           "redundant": ug_red, "source": src["underglow"]},
         "exhaustInfo": {"installed": bool(ex.get("installed")), "color": ex.get("color", "#ff7a1a"),
-                        "redundant": ex_red, "source": src["exhaust"]},
+                        "redundant": ex_red, "source": src["exhaust"],
+                        "customPorts": len(custom_ports) if ex_red else 0},
         "steerInfo": {"angle": float((cfg.get("steer") or {}).get("angle") or 0.0)},
     }
 
@@ -984,11 +1043,15 @@ def build_plan(m, cfg, options, job_id, label):
     spoiler_opt = _sel("spoiler")
     scene = (options or {}).get("scene") if isinstance((options or {}).get("scene"), dict) else {}
     if scene.get("env") == "custom":
-        ef = os.path.basename(str(scene.get("envFile") or ""))
-        hp = (Path.home() / "Downloads" / ef) if ef else None
         scene = dict(scene)
-        if hp is not None and hp.is_file():
+        hp = _resolve_hdri_file(scene.get("envPath"))
+        if hp is None:
+            ef = os.path.basename(_clean_user_path(scene.get("envFile")))
+            if ef:
+                hp = _resolve_hdri_file(HDRI_DIR / ef)
+        if hp is not None:
             scene["envPath"] = str(hp)
+            scene["envFile"] = hp.name
     scene_lights = scene.get("lights") if isinstance(scene.get("lights"), dict) else {}
     fixture_plan = _fixture_plan(m, cfg, _sel("front_kit"), _sel("rear_kit"), scene)
     for sid, oid in cfg["parts"].items():
@@ -1188,6 +1251,7 @@ def build_plan(m, cfg, options, job_id, label):
     materials = {}
     paint_cfg = cfg.get("paints") or {}
     alpha_cfg = cfg.get("alphaTile") or {}
+    carbon_cfg = cfg.get("carbonTile") or {}
     light_cols = fixture_plan["lightColors"]
     for mn in used_mats:
         spec = copy.deepcopy(m["materials"][mn])
@@ -1204,6 +1268,8 @@ def build_plan(m, cfg, options, job_id, label):
                 spec["roughness"] = pz.get("roughness", spec.get("roughness", 0.27))
                 spec["clearcoat"] = pz.get("clearcoat", spec.get("clearcoat", 0.85))
                 spec["clearcoatRoughness"] = pz.get("clearcoatRoughness", spec.get("clearcoatRoughness", 0.06))
+                spec["paintFlake"] = pz.get("flake", spec.get("defaultFlake", 0.0))
+                spec["paintFlakeSize"] = spec.get("defaultFlakeSize", 6.0)
         alpha_tile = alpha_cfg.get(mn) if kind == "alpha" else None
         for slot_name in ("diffuse", "normal", "arm", "emissive", "mask"):
             rel = src_files.get(slot_name)
@@ -1226,8 +1292,11 @@ def build_plan(m, cfg, options, job_id, label):
             want_alpha = bool(kind == "alpha" and slot_name == "diffuse")
             p, _mime = convert_texture(str(ws), str(TEX_CACHE), rel, maxsize=2048, want_alpha=want_alpha, quality=92)
             tex_files[slot_name] = p
-        if kind == "alpha" and alpha_tile and alpha_tile.get("enabled"):
-            spec["alphaTile"] = alpha_tile
+        if kind == "alpha" and alpha_tile:
+            if alpha_tile.get("enabled"):
+                spec["alphaTile"] = alpha_tile
+            # UV channel selection applies to the alpha texture whether or not pre-tiling is on:
+            # some sheets are not tiled but still sample a different UV set (e.g. Zonda Cinque Alpha_02).
             try:
                 uvc = int(alpha_tile.get("uv", 0))
                 spec.setdefault("uv", {})["diffuse"] = uvc
@@ -1242,7 +1311,7 @@ def build_plan(m, cfg, options, job_id, label):
                 try:
                     tex_files["emissive"] = derive_light_emit(str(ws), str(TEX_CACHE), on_rel, mask_rel, st,
                                                               light_cols, maxsize=1024)
-                    spec["emissiveStrength"] = 2.4
+                    spec["emissiveStrength"] = 1.0
                 except Exception:
                     spec["emissiveStrength"] = 0.0
             else:
@@ -1260,12 +1329,41 @@ def build_plan(m, cfg, options, job_id, label):
             else:
                 spec["emissiveStrength"] = 0.0
         if kind == "carbon":
-            if spec.get("carbonTextures"):
-                for key_c, rel_c in CARBON_SRC.items():
-                    pc, _mime = convert_texture(str(ws), str(TEX_CACHE), rel_c, maxsize=2048, want_alpha=False, quality=94)
-                    tex_files[key_c] = pc
+            ct = carbon_cfg.get(mn) if isinstance(carbon_cfg.get(mn), dict) else {}
+            cd = spec.get("carbonDefaults") or {}
+            fin = ct.get("finish") if ct.get("finish") in CARBON_FINISHES else (cd.get("finish") if cd.get("finish") in CARBON_FINISHES else "gloss")
+            wv = ct.get("weave") if ct.get("weave") in CARBON_WEAVES else (cd.get("weave") if cd.get("weave") in CARBON_WEAVES else "carbon1")
+            fd = CARBON_FINISH_DEFAULTS[fin]
+            spec["carbonFinish"] = fin
+            spec["carbonWeave"] = wv
+            cuv = max(0, min(3, int(ct.get("uv", cd.get("uv", 2)))))
+            spec["carbonUv"] = cuv
+            uvs = spec.setdefault("uv", {})
+            for _uk in ("diffuse", "normal", "arm", "emissive", "mask", "carbonBase", "carbonRough", "carbonMetal", "carbon"):
+                if _uk in uvs or _uk.startswith("carbon"):
+                    uvs[_uk] = cuv
+            spec["roughness"] = round(float(fd["roughness"]), 3)
+            spec["clearcoat"] = round(float(fd["clearcoat"]), 3)
+            spec["clearcoatRoughness"] = round(float(fd["clearcoatRoughness"]), 3)
+            spec["metallic"] = round(float(spec.get("metallic") if spec.get("metallic") is not None else 0.8), 3)
+            if ct.get("enabled", True):
+                try:
+                    cc1 = ct.get("color1") or cd.get("color1", "#575757")
+                    cc2 = ct.get("color2") or cd.get("color2", "#424242")
+                    ctile = max(1, min(128, int(ct.get("tiles", cd.get("tiles", 11)))))
+                    csz = max(256, min(4096, int(ct.get("texSize", cd.get("texSize", 1024)))))
+                    tex_files["carbon"] = derive_carbon_texture(
+                        str(TEX_CACHE), cc1, cc2, ctile, csz, fin, wv, "diffuse")
+                    tex_files["carbonNormal"] = derive_carbon_texture(
+                        str(TEX_CACHE), cc1, cc2, ctile, csz, fin, wv, "normal")
+                    spec["carbonTile"] = [float(ctile), float(ctile)]
+                    spec["carbonGenerated"] = {"tiles": ctile, "texSize": csz, "color1": cc1, "color2": cc2,
+                                               "finish": fin, "weave": wv}
+                    spec["carbonTextures"] = False
+                except Exception:
+                    tex_files["carbon"] = ensure_carbon_texture(str(TEX_CACHE))
             else:
-                tex_files["carbon"] = ensure_carbon_texture(str(TEX_CACHE))
+                spec["carbonTextures"] = False
         spec["blenderFiles"] = tex_files
         materials[mn] = spec
 
@@ -1369,35 +1467,85 @@ def build_plan(m, cfg, options, job_id, label):
 # Blender launcher
 # ---------------------------------------------------------------------------
 HDRI_DIR = Path(os.environ.get("NFS_HDRI_DIR") or (Path.home() / "Downloads"))
+HDRI_EXTS = (".exr", ".hdr")
 
 
-def list_hdri_files():
+def _clean_user_path(raw):
+    t = str(raw or "").strip()
+    if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"'):
+        t = t[1:-1].strip()
+    return t
+
+
+def _resolve_hdri_file(raw):
+    """Resolve a user-supplied EXR/HDR path (absolute / ~ / env vars) or return None."""
+    t = _clean_user_path(raw)
+    if not t:
+        return None
+    try:
+        q = Path(os.path.expandvars(os.path.expanduser(t)))
+        if q.suffix.lower() not in HDRI_EXTS:
+            return None
+        q = q.resolve()
+        return q if q.is_file() else None
+    except Exception:
+        return None
+
+
+def list_hdri_dir(dir_path=None):
+    """List EXR/HDR files in an arbitrary folder (defaults to the Downloads folder)."""
+    raw = _clean_user_path(dir_path)
+    d = Path(os.path.expandvars(os.path.expanduser(raw))) if raw else HDRI_DIR
+    try:
+        d = d.resolve()
+    except Exception:
+        d = d.absolute()
+    if not d.is_dir():
+        raise FileNotFoundError("文件夹不存在：%s" % d)
     out = []
     try:
-        for p in sorted(HDRI_DIR.iterdir(), key=lambda x: x.name.lower()):
-            if p.is_file() and p.suffix.lower() in (".exr", ".hdr"):
-                out.append({"name": p.name, "size": p.stat().st_size})
+        for p in sorted(d.iterdir(), key=lambda x: x.name.lower()):
+            if p.is_file() and p.suffix.lower() in HDRI_EXTS:
+                try:
+                    sz = p.stat().st_size
+                except Exception:
+                    sz = 0
+                out.append({"name": p.name, "size": sz, "path": str(p)})
+    except Exception as e:
+        raise RuntimeError("无法读取文件夹：%s（%s）" % (d, e))
+    try:
+        parent = str(d.parent) if d.parent != d else ""
     except Exception:
-        pass
-    return out
+        parent = ""
+    return {"dir": str(d), "parent": parent, "files": out}
+
+
+def list_hdri_files(dir_path=None):
+    try:
+        return list_hdri_dir(dir_path)["files"]
+    except Exception:
+        return []
 
 
 _HDRI_LOCK = threading.Lock()
 
 
-def hdri_preview_path(name):
-    name = os.path.basename(str(name or ""))
-    src = HDRI_DIR / name
-    if not name or src.suffix.lower() not in (".exr", ".hdr") or not src.is_file():
-        raise FileNotFoundError("未在下载文件夹找到环境贴图：%s" % name)
+def hdri_preview_path(name=None, path=None):
+    src = _resolve_hdri_file(path) if path else None
+    if src is None and name:
+        nm = os.path.basename(_clean_user_path(name))
+        if nm:
+            src = _resolve_hdri_file(HDRI_DIR / nm)
+    if src is None:
+        raise FileNotFoundError("未找到环境贴图（支持 .exr / .hdr）：%s" % (path or name or ""))
     cache_dir = TEX_CACHE / "hdri"
     cache_dir.mkdir(parents=True, exist_ok=True)
-    key = hashlib.sha1(("%s|%d|%d" % (name, src.stat().st_size, int(src.stat().st_mtime))).encode("utf-8")).hexdigest()[:16]
-    out = cache_dir / (key + ".jpg")
-    if out.is_file() and out.stat().st_size > 1024:
+    key = hashlib.sha1(("%s|%d|%d" % (str(src).lower(), src.stat().st_size, int(src.stat().st_mtime))).encode("utf-8")).hexdigest()[:16]
+    out = cache_dir / (key + ".hdr")
+    if out.is_file() and out.stat().st_size > 2048:
         return out
     with _HDRI_LOCK:
-        if out.is_file() and out.stat().st_size > 1024:
+        if out.is_file() and out.stat().st_size > 2048:
             return out
         blender = find_blender()
         if not blender:
@@ -1411,18 +1559,152 @@ def hdri_preview_path(name):
             "if w > 2048:\n"
             "    img.scale(2048, max(1, int(2048 * h / float(w))))\n"
             "sc = bpy.context.scene\n"
-            "sc.view_settings.view_transform = 'AgX'\n"
-            "sc.render.image_settings.file_format = 'JPEG'\n"
-            "sc.render.image_settings.quality = 92\n"
+            "sc.view_settings.view_transform = 'Raw'\n"
+            "sc.view_settings.look = 'None'\n"
+            "sc.view_settings.exposure = 0\n"
+            "sc.view_settings.gamma = 1\n"
+            "sc.render.image_settings.file_format = 'HDR'\n"
+            "sc.render.image_settings.color_depth = '32'\n"
+            "sc.render.image_settings.color_mode = 'RGB'\n"
             "img.save_render(dst, scene=sc)\n"
         )
-        tmp = out.with_suffix(".tmp.jpg")
+        tmp = out.with_suffix(".tmp.hdr")
         r = subprocess.run([blender, "-b", "--factory-startup", "--python-expr", code, "--", str(src), str(tmp)],
                            capture_output=True, timeout=120)
         if r.returncode != 0 or not tmp.is_file():
             raise RuntimeError("环境贴图转换失败")
         os.replace(tmp, out)
         return out
+
+
+_HDRI_PICK_LOCK = threading.Lock()
+
+
+def _pick_hdri_win32(init_dir, initial_file=None):
+    """Native Windows open-file dialog through comdlg32 (ctypes, no tkinter needed)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class OPENFILENAMEW(ctypes.Structure):
+        _fields_ = [
+            ("lStructSize", wintypes.DWORD),
+            ("hwndOwner", wintypes.HWND),
+            ("hInstance", wintypes.HINSTANCE),
+            ("lpstrFilter", wintypes.LPCWSTR),
+            ("lpstrCustomFilter", wintypes.LPWSTR),
+            ("nMaxCustFilter", wintypes.DWORD),
+            ("nFilterIndex", wintypes.DWORD),
+            ("lpstrFile", wintypes.LPWSTR),
+            ("nMaxFile", wintypes.DWORD),
+            ("lpstrFileTitle", wintypes.LPWSTR),
+            ("nMaxFileTitle", wintypes.DWORD),
+            ("lpstrInitialDir", wintypes.LPCWSTR),
+            ("lpstrTitle", wintypes.LPCWSTR),
+            ("Flags", wintypes.DWORD),
+            ("nFileOffset", wintypes.WORD),
+            ("nFileExtension", wintypes.WORD),
+            ("lpstrDefExt", wintypes.LPCWSTR),
+            ("lCustData", wintypes.LPARAM),
+            ("lpfnHook", ctypes.c_void_p),
+            ("lpTemplateName", wintypes.LPCWSTR),
+            ("pvReserved", ctypes.c_void_p),
+            ("dwReserved", wintypes.DWORD),
+            ("FlagsEx", wintypes.DWORD),
+        ]
+
+    filt = ("EXR / HDR 环境贴图 (*.exr;*.hdr)\0*.exr;*.hdr\0"
+            "OpenEXR (*.exr)\0*.exr\0"
+            "Radiance HDR (*.hdr)\0*.hdr\0"
+            "所有文件 (*.*)\0*.*\0\0")
+    buf = ctypes.create_unicode_buffer(32768)
+    if initial_file and os.path.isfile(initial_file):
+        buf.value = str(initial_file)
+    ofn = OPENFILENAMEW()
+    ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
+    try:
+        ofn.hwndOwner = ctypes.windll.user32.GetForegroundWindow() or None
+    except Exception:
+        ofn.hwndOwner = None
+    ofn.hInstance = None
+    ofn.lpstrFilter = filt
+    ofn.nFilterIndex = 1
+    ofn.lpstrFile = ctypes.cast(buf, wintypes.LPWSTR)
+    ofn.nMaxFile = 32768
+    ofn.lpstrInitialDir = init_dir or None
+    ofn.lpstrTitle = "选择环境贴图（EXR / HDR）"
+    # OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_ENABLESIZING
+    ofn.Flags = 0x00080000 | 0x00001000 | 0x00000800 | 0x00000008 | 0x00800000
+    ofn.lpstrDefExt = "exr"
+    try:
+        fn = ctypes.windll.comdlg32.GetOpenFileNameW
+        fn.argtypes = [ctypes.POINTER(OPENFILENAMEW)]
+        fn.restype = wintypes.BOOL
+        ok = fn(ctypes.byref(ofn))
+    except Exception as e:
+        raise RuntimeError("调用系统文件选择窗口失败：%s" % e)
+    out = buf.value.strip()
+    # GetOpenFileName returns 0 both on cancel and on error; only trust non-empty result.
+    if not ok or not out:
+        return None
+    return out
+
+
+def _pick_hdri_tk(init_dir):
+    import tkinter
+    from tkinter import filedialog
+    root = tkinter.Tk()
+    try:
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        root.update()
+        return filedialog.askopenfilename(
+            parent=root, title="选择环境贴图（EXR / HDR）", initialdir=init_dir,
+            filetypes=[("EXR / HDR 环境贴图", "*.exr *.hdr"), ("OpenEXR", "*.exr"),
+                       ("Radiance HDR", "*.hdr"), ("所有文件", "*.*")]) or None
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+def hdri_pick_dialog(initial=None):
+    """Open the OS file picker (server machine) for an arbitrary EXR/HDR file."""
+    init_dir = None
+    init_file = _resolve_hdri_file(initial)
+    if init_file is not None:
+        init_dir = str(init_file.parent)
+    else:
+        t = _clean_user_path(initial)
+        if t:
+            try:
+                q = Path(os.path.expandvars(os.path.expanduser(t)))
+                if q.is_dir():
+                    init_dir = str(q)
+            except Exception:
+                pass
+    if not init_dir:
+        init_dir = str(HDRI_DIR) if HDRI_DIR.is_dir() else str(Path.home())
+    with _HDRI_PICK_LOCK:
+        errors = []
+        if sys.platform == "win32":
+            try:
+                return _pick_hdri_win32(init_dir, init_file)
+            except Exception as e:
+                errors.append(str(e))
+            try:
+                return _pick_hdri_tk(init_dir)
+            except Exception as e:
+                errors.append(str(e))
+        else:
+            try:
+                return _pick_hdri_tk(init_dir)
+            except Exception as e:
+                errors.append(str(e))
+        raise RuntimeError("；".join([x for x in errors if x])[:400] or "无法打开文件选择窗口")
 
 
 def find_blender(preferred=None):
@@ -1591,15 +1873,34 @@ class Handler(BaseHTTPRequestHandler):
                 if not get_manifest(car_id):
                     return self._json({"error": "未知车辆"}, 404)
                 return self._json({"presets": list_presets(car_id), "defaultId": get_default_preset(car_id)})
+            if path == "/api/carbon-tex":
+                c1 = _hex_or(qs.get("c1", ["#575757"])[0], "#575757")
+                c2 = _hex_or(qs.get("c2", ["#424242"])[0], "#424242")
+                try:
+                    t = int(float(qs.get("t", ["11"])[0]))
+                    sz = int(float(qs.get("s", ["1024"])[0]))
+                except Exception:
+                    t, sz = 11, 1024
+                t = max(1, min(128, t)); sz = max(256, min(4096, sz))
+                fin = qs.get("f", ["gloss"])[0]
+                wv = qs.get("w", ["twill"])[0]
+                kd = qs.get("k", ["diffuse"])[0]
+                out = derive_carbon_texture(str(TEX_CACHE), c1, c2, t, sz, fin, wv, kd)
+                return self._serve_file(Path(out), ctype="image/png", cache=True)
             if path == "/api/hdri/list":
-                return self._json({"dir": str(HDRI_DIR), "files": list_hdri_files()})
+                try:
+                    info = list_hdri_dir(qs.get("dir", [""])[0])
+                    return self._json(info)
+                except Exception as e:
+                    return self._json({"error": str(e), "dir": qs.get("dir", [""])[0], "parent": "", "files": []}, 400)
             if path == "/api/hdri/preview":
                 nm = qs.get("name", [""])[0]
+                pp = qs.get("path", [""])[0]
                 try:
-                    out = hdri_preview_path(nm)
+                    out = hdri_preview_path(name=nm, path=pp)
                 except Exception as e:
                     return self._json({"error": str(e)}, 404)
-                return self._serve_file(Path(out), ctype="image/jpeg", cache=True)
+                return self._serve_file(Path(out), ctype="application/octet-stream", cache=True)
             if path == "/api/export/status":
                 jid = qs.get("job", [""])[0]
                 with JOBS_LOCK:
@@ -1720,6 +2021,18 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         try:
             body = self._read_json()
+            if path == "/api/hdri/pick":
+                try:
+                    chosen = hdri_pick_dialog(initial=body.get("path") or body.get("dir") or "")
+                except Exception as e:
+                    return self._json({"error": "无法打开文件选择窗口：%s" % e}, 500)
+                if not chosen:
+                    return self._json({"cancelled": True})
+                try:
+                    q = Path(chosen).resolve()
+                    return self._json({"path": str(q), "name": q.name, "dir": str(q.parent)})
+                except Exception as e:
+                    return self._json({"error": str(e)}, 500)
             if path == "/api/anim-overrides":
                 car_id = body.get("carId", "")
                 anim_id = body.get("animId", "")

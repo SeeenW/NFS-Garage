@@ -1371,6 +1371,59 @@ def normalize_mount_adj(src, limit_pos=1500.0):
     return out
 
 
+LIGHT_SPREAD_LIMIT = 1000.0
+
+
+def normalize_light_adj(src, limit_pos=1500.0):
+    """Manual light mount adjustment + ``spread`` (left/right lamp spacing change, mm).
+
+    ``spread`` is the change of the distance between the left and right lamps: positive
+    pushes them apart, negative pulls them together (each lamp moves half of ``spread``).
+    """
+    out = normalize_mount_adj(src, limit_pos)
+    s = src if isinstance(src, dict) else {}
+    out["spread"] = round(max(-LIGHT_SPREAD_LIMIT, min(LIGHT_SPREAD_LIMIT, _safe_float(s.get("spread"), 0.0))), 1)
+    return out
+
+
+def apply_light_spread(items, spread):
+    """Shift left/right lamps along world Z (lateral) around their midpoint by ``spread`` mm total."""
+    try:
+        sp = float(spread or 0.0)
+    except Exception:
+        sp = 0.0
+    sp = max(-LIGHT_SPREAD_LIMIT, min(LIGHT_SPREAD_LIMIT, sp))
+    if not items or len(items) < 2 or abs(sp) < 0.01:
+        return items
+    keys = ("name", "dir") if isinstance(items[0], dict) else ()
+    zs = []
+    for e in items:
+        try:
+            zs.append(float(e["matrix"][14]))
+        except Exception:
+            pass
+    if len(zs) < 2:
+        return items
+    cz = (min(zs) + max(zs)) * 0.5
+    half = sp * 0.0005  # each lamp moves half of the spacing change
+    out = []
+    for e in items:
+        try:
+            d = float(e["matrix"][14]) - cz
+        except Exception:
+            out.append(e)
+            continue
+        if abs(d) < 1e-6:
+            out.append(e)
+            continue
+        ne = dict(e)
+        mt = list(e["matrix"])
+        mt[14] = mt[14] + (half if d > 0 else -half)
+        ne["matrix"] = mt
+        out.append(ne)
+    return out
+
+
 def normalize_wheel_manual(src, fallback=None):
     """Normalise manual wheel layout config (mm; left/right mirrored around z=0)."""
     src = src if isinstance(src, dict) else {}
@@ -2435,22 +2488,27 @@ def build_manifest(car, workspace=None):
     _paint_zones = []
     for _i, _mn in enumerate(_paint_all):
         _sp = _mats.get(_mn) or {}
-        _col = default_paint if _i == 0 else (_sp.get("defaultPaintColor") or default_paint)
+        _col = _sp.get("defaultPaintColor") or default_paint
+        _type = _sp.get("paintType") or "metallic"
         _paint_zones.append({
             "name": _mn, "label": ("主车漆" if _i == 0 else "分区车漆 %d" % (_i + 1)),
             "usedBy": _paint_used_by.get(_mn, []),
             "defaultColor": _col.lower() if isinstance(_col, str) else default_paint,
-            "defaultColor2": "#ffffff",
-            "type": "metallic",
+            "defaultColor2": (_sp.get("defaultPaintColor2") or "#ffffff").lower(),
+            "type": _type,
             "metallic": round(float(_sp.get("metallic", 0.72)), 3),
             "roughness": round(float(_sp.get("roughness", 0.27)), 3),
             "clearcoat": round(float(_sp.get("clearcoat", 0.85)), 3),
             "clearcoatRoughness": round(float(_sp.get("clearcoatRoughness", 0.06)), 3),
+            "defaultFlake": round(float(_sp.get("defaultFlake", 0.55 if _type == "metallic" else 0.0)), 3),
+            "defaultFlakeSize": round(float(_sp.get("defaultFlakeSize", 6.0)), 2),
         })
     if not _paint_zones:
         _paint_zones = [{"name": "paint", "label": "车漆", "usedBy": [], "defaultColor": default_paint,
                          "defaultColor2": "#ffffff", "type": "metallic", "metallic": 0.72, "roughness": 0.27,
-                         "clearcoat": 0.85, "clearcoatRoughness": 0.06}]
+                         "clearcoat": 0.85, "clearcoatRoughness": 0.06, "defaultFlake": 0.55, "defaultFlakeSize": 6.0}]
+    if _paint_zones:
+        default_paint = _paint_zones[0]["defaultColor"]
 
     # alpha-tile candidates: small repeating alpha textures (TEX_Alpha_01 / TEX_Details_Alpha_01 ...)
     alpha_tile = []
@@ -2464,6 +2522,34 @@ def build_manifest(car, workspace=None):
             alpha_tile.append({"mat": _mn, "diffuse": _d, "normal": ((_sp.get("files") or {}).get("normal") or ""),
                                "uv": int(((_sp.get("uv") or {}).get("diffuse", 0)) or 0)})
     _alpha_default = {t["mat"]: {"enabled": True, "tiles": 16, "size": 1024, "uv": int(t.get("uv", 0) or 0)} for t in alpha_tile}
+
+    # carbon-fibre materials: procedural weave defaults parsed from each material's props.txt
+    carbon_tile = []
+    for _mn in used_names:
+        _sp = _mats.get(_mn) or {}
+        if _sp.get("kind") != "carbon":
+            continue
+        _cd = _sp.get("carbonDefaults") or {}
+        _ctiles = max(1, min(128, int(round(float(_cd.get("tiles", 11)) * 2.0))))
+        carbon_tile.append({
+            "mat": _mn,
+            "tiles": _ctiles,
+            "texSize": 1024,
+            "uv": int(((_sp.get("uv") or {}).get("carbonBase", 2)) if (_sp.get("uv") or {}).get("carbonBase") is not None else 2),
+            "color1": _cd.get("color1", "#575757"),
+            "color2": _cd.get("color2", "#424242"),
+            "metallic": round(float(_sp.get("metallic", 0.8)), 3),
+            "roughness": round(float(_sp.get("roughness", 0.6)), 3),
+            "clearcoat": round(float(_sp.get("clearcoat", 0.85)), 3),
+            "clearcoatRoughness": round(float(_sp.get("clearcoatRoughness", 0.06)), 3),
+            "finish": _cd.get("finish", "gloss"),
+            "weave": _cd.get("weave", "carbon1"),
+        })
+    _carbon_default = {t["mat"]: {"enabled": True, "tiles": int(t.get("tiles", 11)),
+                                  "texSize": int(t.get("texSize", 1024)), "uv": int(t.get("uv", 2)),
+                                  "color1": t.get("color1", "#575757"), "color2": t.get("color2", "#424242"),
+                                  "finish": t.get("finish", "gloss"), "weave": t.get("weave", "carbon1")}
+                       for t in carbon_tile}
 
     # body bbox from stock base/front/rear for geometry fallbacks
     _body_pts = []
@@ -2517,13 +2603,14 @@ def build_manifest(car, workspace=None):
         "steering": bool(_steer_bone),
     })
 
-    _light_adj = normalize_mount_adj({}, 1500.0)
+    _light_adj = normalize_light_adj({}, 1500.0)
     _default_paints = {}
     for _z in _paint_zones:
         _default_paints[_z["name"]] = {
-            "color": _z["defaultColor"], "color2": "#ffffff", "type": _z["type"],
+            "color": _z["defaultColor"], "color2": _z["defaultColor2"], "type": _z["type"],
             "metallic": _z["metallic"], "roughness": _z["roughness"],
             "clearcoat": _z["clearcoat"], "clearcoatRoughness": _z["clearcoatRoughness"],
+            "flake": _z.get("defaultFlake", 0.0), "flakeSize": _z.get("defaultFlakeSize", 6.0),
         }
 
     default_config = {
@@ -2535,6 +2622,7 @@ def build_manifest(car, workspace=None):
             "tail": {"color": "#ff2a1a", "redundant": _fx_source["tail"] == "missing", **_light_adj},
             "reverse": {"color": "#ffffff"},
             "interior": {"color": "#ffd8a8"},
+            "beam": {"source": 160.0, "ratio": 0.70, "angle": 25.0},
         },
         "underglow": {
             "installed": False, "zones": {"front": True, "rear": True, "left": True, "right": True},
@@ -2549,9 +2637,11 @@ def build_manifest(car, workspace=None):
             "color": "#ff7a1a", "redundant": _fx_source["exhaust"] == "missing",
             "dx": 0.0, "dy": 0.0, "dz": 0.0, "rx": 0.0, "ry": 0.0, "rz": 0.0,
             "sx": 1.0, "sy": 1.0, "sz": 1.0,
+            "ports": [],
         },
         "steer": {"angle": 0.0},
         "alphaTile": _alpha_default,
+        "carbonTile": _carbon_default,
         "plates": {"model": default_plate, "texture": None, "front": False, "rear": False,
                    "redundant": bool(_lic_src == "missing" or _fp_src == "missing"),
                    "frontAdj": normalize_mount_adj({}, 500.0),
@@ -2590,6 +2680,7 @@ def build_manifest(car, workspace=None):
         },
         "paintZones": _paint_zones,
         "alphaTileMats": alpha_tile,
+        "carbonTileMats": carbon_tile,
         "fixtures": fixtures,
         "slots": slots,
         "kits": kits,

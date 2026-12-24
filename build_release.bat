@@ -17,6 +17,7 @@ python -m PyInstaller --noconfirm --clean --onefile --console ^
   --name "NFS Garage" ^
   --add-data "app;app" ^
   --add-data "blender/import_car.py;blender" ^
+  --add-data "assets/carbon;assets/carbon" ^
   --hidden-import tkinter ^
   --hidden-import tkinter.filedialog ^
   --hidden-import tkinter.messagebox ^

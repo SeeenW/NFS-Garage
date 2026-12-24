@@ -29,6 +29,7 @@ import json
 import math
 import os
 import re
+import sys
 import threading
 from pathlib import Path
 
@@ -75,6 +76,111 @@ def hex_to_rgb(h):
 
 def rgb_to_hex(rgb):
     return "#%02x%02x%02x" % tuple(int(round(clamp(c) * 255)) for c in rgb[:3])
+
+
+def lin_to_hex(rgb):
+    """Linear-light RGB (Unreal vector params) -> sRGB hex."""
+    def _c(v):
+        v = clamp(float(v))
+        s = 12.92 * v if v <= 0.0031308 else 1.055 * (v ** (1.0 / 2.4)) - 0.055
+        return int(round(clamp(s) * 255))
+    return "#%02x%02x%02x" % tuple(_c(x) for x in rgb[:3])
+
+
+def _vec_get(props, *names):
+    vecs = props.get("vectors") if isinstance(props.get("vectors"), dict) else {}
+    low = {str(k).strip().lower(): v for k, v in vecs.items()}
+    for n in names:
+        v = low.get(n.strip().lower())
+        if isinstance(v, (list, tuple)) and len(v) >= 3:
+            return [float(v[0]), float(v[1]), float(v[2])]
+    return None
+
+
+def _scalar_get(props, *names):
+    scal = props.get("scalars") if isinstance(props.get("scalars"), dict) else {}
+    low = {str(k).strip().lower(): v for k, v in scal.items()}
+    for n in names:
+        if n.strip().lower() in low:
+            try:
+                return float(low[n.strip().lower()])
+            except Exception:
+                pass
+    return None
+
+
+CARBON_FINISH_DEFAULTS = {
+    # finish -> Principled / Three.js surface response (texture itself is shared)
+    "gloss": {"label": "亮光碳纤（清漆）", "clearcoat": 1.0, "clearcoatRoughness": 0.035, "roughness": 0.30},
+    "satin": {"label": "缎面碳纤", "clearcoat": 0.70, "clearcoatRoughness": 0.16, "roughness": 0.46},
+    "matte": {"label": "哑光碳纤", "clearcoat": 0.03, "clearcoatRoughness": 0.62, "roughness": 0.76},
+}
+CARBON_FINISHES = ("gloss", "satin", "matte")
+# Bundled ready-made carbon / kevlar texture sets (from the CSR2 global texture pack the user
+# provided). Each ships a diffuse weave plus a "Material / MaterialOpacity" mask whose green
+# channel is a woven relief/masking pattern; that channel is converted into a tangent-space
+# normal map at load time (the masks are not true normal maps themselves).
+CARBON_PATTERNS = {
+    "carbon1": {"label": "随附 · 碳纤斜纹 1（经典）", "diffuse": "carbon1_d.png", "mask": "carbon1_m.png", "gain": 1.45, "relief": 0.95},
+    "carbon2": {"label": "随附 · 碳纤斜纹 2（细密）", "diffuse": "carbon2_d.png", "mask": "carbon2_m.png", "gain": 1.38, "relief": 0.90},
+    "kevlar1": {"label": "随附 · 凯夫拉 1（橄榄金）", "diffuse": "kevlar1_d.png", "mask": "kevlar1_m.png", "gain": 1.12, "relief": 0.95},
+    "matte": {"label": "随附 · 哑光碳纤", "diffuse": "matte_d.png", "mask": "matte_m.png", "gain": 1.50, "relief": 0.62},
+    "polished": {"label": "随附 · 亮光碳纤", "diffuse": "polished_d.png", "mask": "polished_m.png", "gain": 1.35, "relief": 1.0},
+    "twill": {"label": "程序 · 2×2 斜纹", "procedural": True},
+    "plain": {"label": "程序 · 1×1 平纹", "procedural": True},
+}
+CARBON_WEAVES = tuple(CARBON_PATTERNS.keys())
+CARBON_PROCEDURAL = ("twill", "plain")
+
+
+def carbon_default_pattern(finish):
+    if finish == "matte":
+        return "matte"
+    if finish == "satin":
+        return "carbon2"
+    return "carbon1"
+
+
+def _carbon_asset_dir():
+    bases = []
+    try:
+        bases.append(Path(__file__).resolve().parent)
+    except Exception:
+        pass
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bases.append(Path(meipass))
+    for b in bases:
+        d = b / "assets" / "carbon"
+        if d.is_dir():
+            return d
+    return bases[0] / "assets" / "carbon" if bases else Path("assets/carbon")
+
+
+def infer_carbon_finish(clearcoat=None, cc_rough=None, rmin=None, rmax=None):
+    """Infer a sensible carbon finish (gloss / satin / matte) from the material's props."""
+    if clearcoat is not None and clearcoat <= 0.25:
+        return "matte"
+    if cc_rough is not None:
+        if cc_rough >= 0.42:
+            # high lacquer roughness: dry matte unless the material explicitly claims full clearcoat
+            if clearcoat is not None and clearcoat >= 0.9:
+                return "satin"
+            return "matte"
+        if cc_rough >= 0.14:
+            return "satin"
+    if rmin is not None and rmax is not None and (rmin + rmax) * 0.5 >= 0.62 and (clearcoat is None or clearcoat < 0.85):
+        return "matte"
+    return "gloss"
+
+
+PAINT_TYPE_DEFAULTS = {
+    "solid": {"metallic": 0.06, "roughness": 0.42, "clearcoat": 0.60, "clearcoatRoughness": 0.07, "flake": 0.0},
+    "metallic": {"metallic": 0.75, "roughness": 0.28, "clearcoat": 0.85, "clearcoatRoughness": 0.05, "flake": 0.55},
+    "pearl": {"metallic": 0.55, "roughness": 0.24, "clearcoat": 0.95, "clearcoatRoughness": 0.04, "flake": 0.35},
+    "matte": {"metallic": 0.04, "roughness": 0.68, "clearcoat": 0.08, "clearcoatRoughness": 0.35, "flake": 0.0},
+    "chameleon": {"metallic": 0.80, "roughness": 0.22, "clearcoat": 0.95, "clearcoatRoughness": 0.04, "flake": 0.45},
+}
 
 
 # ---------------------------------------------------------------------------
@@ -304,16 +410,31 @@ def _kind_of(name, parent, mat, props):
 
 
 def _guess_default_paint(name, props, car_id):
-    vecs = {k.lower(): v for k, v in props.get("vectors", {}).items()}
-    for k in ("base color", "paintcolor", "paint color", "basecolor"):
-        if k in vecs:
-            c = vecs[k]
-            if max(c) > 0.02:
-                return rgb_to_hex(c)
+    c = _vec_get(props, "Base Color", "BaseColor", "PaintColor", "Paint Color", "Color1", "Color")
+    if c and max(abs(x) for x in c) > 0.001:
+        return lin_to_hex(c)
     for key, color in CAR_DEFAULT_PAINTS.items():
         if key in (car_id or ""):
             return color
     return "#c0392b"
+
+
+def _infer_paint_type(name, parent, props, metallic=None, roughness=None):
+    t = ((name or "") + " " + (parent or "")).lower()
+    if any(x in t for x in ("matte", "satin")):
+        return "matte"
+    if any(x in t for x in ("chameleon", "colorchange", "color_change", "colorshift")):
+        return "chameleon"
+    if any(x in t for x in ("pearl", "crystal", "diamond")):
+        return "pearl"
+    if metallic is None:
+        return "metallic"
+    cc = _scalar_get(props, "ClearCoat")
+    if metallic <= 0.12 and (roughness is not None and roughness >= 0.4) and (cc is None or cc <= 0.25):
+        return "matte"
+    if metallic <= 0.15 and (roughness is None or roughness >= 0.35):
+        return "solid"
+    return "metallic"
 
 
 def _tex_ref(workspace, rel):
@@ -446,20 +567,45 @@ def resolve_material(name, index, mat_path, props_path, car_id):
     if kind == "paint":
         put("decal", decal_tex)  # kept for reference; paint is rendered as a user-selectable colour
         put("mask", mask_tex)
-        metallic = clamp(float(scalars.get("Metallic", 0.72)), 0.0, 1.0)
-        roughness = clamp(float(scalars.get("Roughness", 0.27)), 0.04, 1.0)
-        clearcoat = clamp(float(scalars.get("ClearCoat", 0.85)), 0.0, 1.0)
-        clearcoat_r = clamp(float(scalars.get("ClearCoatRoughness", 0.06)), 0.01, 1.0)
-        if "Metallic" not in scalars and "Roughness" not in scalars:
-            metallic, roughness = 0.68, 0.28
+        sm = _scalar_get(props, "Metallic")
+        sr = _scalar_get(props, "Roughness")
+        sc_cc = _scalar_get(props, "ClearCoat")
+        sc_ccr = _scalar_get(props, "ClearCoatRoughness")
+        ptype = _infer_paint_type(name, parent, props, sm, sr)
+        td = PAINT_TYPE_DEFAULTS[ptype]
+        metallic = clamp(float(sm), 0.0, 1.0) if sm is not None else float(td["metallic"])
+        roughness = clamp(float(sr), 0.04, 1.0) if sr is not None else float(td["roughness"])
+        clearcoat = clamp(float(sc_cc), 0.0, 1.0) if sc_cc is not None else float(td["clearcoat"])
+        clearcoat_r = clamp(float(sc_ccr), 0.01, 1.0) if sc_ccr is not None else float(td["clearcoatRoughness"])
         color = _guess_default_paint(name, props, car_id)
+        c2v = _vec_get(props, "Fresnel Color", "FresnelColor", "Color2", "StarColor2")
+        color2 = lin_to_hex(c2v) if (c2v and max(abs(x) for x in c2v) > 0.001) else "#ffffff"
+        flake = float(td["flake"])
+        fn = _scalar_get(props, "FlakeNormal", "Flake Normal")
+        if fn is not None and ptype in ("metallic", "pearl", "chameleon"):
+            flake = clamp(max(0.12, fn * 1.35), 0.08, 1.0)
+        fsz = _scalar_get(props, "FlakeUVSize", "FlakeSize", "Flake UV Size")
+        flake_size = clamp(fsz if fsz is not None else 6.0, 1.0, 24.0)
         spec.update({
             "baseColor": hex_to_rgb(color), "defaultPaintColor": color,
+            "defaultPaintColor2": color2, "paintType": ptype,
+            "defaultFlake": round(flake, 3), "defaultFlakeSize": round(flake_size, 2),
             "metallic": round(metallic, 3), "roughness": round(roughness, 3),
             "clearcoat": round(clearcoat, 3), "clearcoatRoughness": round(clearcoat_r, 3),
             "paint": True, "alphaMode": "OPAQUE", "doubleSided": False, "opacity": 1.0,
         })
     elif kind == "glass":
+        ws_ = index.workspace if index is not None else None
+        if not normal and index is not None:
+            try:
+                gn = index.find("TEX_Glass_N", hints) or index.find("Glass_N", hints)
+                # Reject matches belonging to other car folders / outside this car + Common
+                if gn and index._score(gn, hints) >= 0:
+                    gn = None
+            except Exception:
+                gn = None
+            if gn:
+                normal = gn
         put("normal", normal)
         put("mask", mask_tex)
         c = vectors.get("FrontColor") or vectors.get("Front Color") or [0.02, 0.024, 0.03]
@@ -528,8 +674,9 @@ def resolve_material(name, index, mat_path, props_path, car_id):
             maps["glassAlpha"] = _derived_ref(ws_, mask_tex, "glassAlpha", size=512, params=gp)
         spec.update({
             "baseColor": clear_c,
-            "metallic": 0.0, "roughness": 0.04, "opacity": gp["clearOpacity"],
+            "metallic": 0.0, "roughness": 0.065 if normal else 0.04, "opacity": gp["clearOpacity"],
             "alphaMode": "BLEND", "doubleSided": True, "clearcoat": 1.0, "transmission": 0.0,
+            "glassNormal": bool(normal),
         })
     elif kind == "light":
         put("diffuse", diffuse)
@@ -537,6 +684,8 @@ def resolve_material(name, index, mat_path, props_path, car_id):
         put("arm", arm)
         put("emissive", emissive)
         put("mask", mask_tex)
+        # The baked light emission sheet samples the same UV channel as the light diffuse map.
+        uv["emissive"] = int((uv.get("diffuse") or 0))
         ws_ = index.workspace if index is not None else None
         if emissive and mask_tex and ws_:
             # Combined emissive = ExtraColor (On_D) * LightMask.R, cached as a small helper texture
@@ -551,23 +700,40 @@ def resolve_material(name, index, mat_path, props_path, car_id):
             "doubleSided": True, "useArm": bool(arm),
         })
     elif kind == "carbon":
-        # Real carbon-fibre textures shipped in Common/carbon-fiber-smooth-bl, sampled on UV2.
-        # (UV0 is degenerate on the source carbon parts; UV2 already contains the tiling coords,
-        # exactly like the reference LamSE.blend - no extra Mapping scale.)
+        # Carbon-fibre weave: generated procedurally (no dependency on downloaded Common textures).
+        # Defaults come from this material's .props.txt (CarbonUV Tile U/V, Carbon1/2Color, Metallic,
+        # ClearCoat...), inheriting Common MAT_Carbon_0001 values when a field is absent.
         ws_ = index.workspace if index is not None else None
-        spec["uv"] = {"diffuse": 2, "normal": 2, "arm": 2, "emissive": 0, "mask": 0,
+        spec["uv"] = {"diffuse": 2, "normal": 2, "arm": 2, "emissive": 2, "mask": 2,
                       "carbonBase": 2, "carbonRough": 2, "carbonMetal": 2}
-        have_carbon = bool(ws_ and all((ws_ / rel).exists() for rel in CARBON_SRC.values()))
-        if have_carbon:
-            for slot_name, rel in CARBON_SRC.items():
-                files[slot_name] = rel
-                maps[slot_name] = _tex_ref(ws_, rel) + "&size=1024"
+        tu = _scalar_get(props, "CarbonUV Tile U", "CarbonUVTileU")
+        tv = _scalar_get(props, "CarbonUV Tile V", "CarbonUVTileV")
+        if tu is None and tv is None:
+            tiles = 11.0
+        else:
+            tiles = max(tu if tu is not None else 0.0, tv if tv is not None else 0.0, 1.0)
+        tiles = int(max(1, min(64, int(round(tiles)))))
+        c1v = _vec_get(props, "Carbon1Color", "Carbon1 Color", "Carbon Color1") or [0.0955, 0.0955, 0.0955]
+        c2v = _vec_get(props, "Carbon2Color", "Carbon2 Color", "Carbon Color2") or [0.0538, 0.0538, 0.0538]
+        color1 = lin_to_hex(c1v) if max(abs(x) for x in c1v) > 0.001 else "#575757"
+        color2 = lin_to_hex(c2v) if max(abs(x) for x in c2v) > 0.001 else "#424242"
+        cm = _scalar_get(props, "Metallic")
+        metallic = clamp(float(cm), 0.0, 1.0) if cm is not None else 0.8
+        rmin = _scalar_get(props, "Roughness Min")
+        rmax = _scalar_get(props, "Roughness Max")
+        roughness = clamp(((rmin if rmin is not None else 0.4) + (rmax if rmax is not None else 0.8)) * 0.5, 0.04, 1.0)
+        ccoat = _scalar_get(props, "ClearCoat")
+        clearcoat = clamp(float(ccoat), 0.0, 1.0) if ccoat is not None else 0.85
+        ccr = _scalar_get(props, "ClearCoatRoughness")
+        clearcoat_r = clamp(float(ccr), 0.01, 1.0) if ccr is not None else 0.06
+        finish = infer_carbon_finish(ccoat, ccr, rmin, rmax)
         spec.update({
-            "baseColor": [0.035, 0.038, 0.043], "metallic": 0.5, "roughness": 0.32,
-            "clearcoat": float(clamp(float(scalars.get("ClearCoat", 0.55)), 0.0, 1.0)),
-            "clearcoatRoughness": float(clamp(float(scalars.get("ClearCoatRoughness", 0.22)), 0.02, 1.0)),
-            "alphaMode": "OPAQUE", "doubleSided": False, "carbonTile": [1.0, 1.0],
-            "carbonTextures": have_carbon,
+            "baseColor": hex_to_rgb(color2), "metallic": round(metallic, 3), "roughness": round(roughness, 3),
+            "clearcoat": round(clearcoat, 3), "clearcoatRoughness": round(clearcoat_r, 3),
+            "alphaMode": "OPAQUE", "doubleSided": False,
+            "carbonTextures": False,
+            "carbonDefaults": {"tiles": tiles, "color1": color1, "color2": color2,
+                               "finish": finish, "weave": carbon_default_pattern(finish)},
         })
     elif kind == "alpha":
         put("diffuse", diffuse)
@@ -609,6 +775,7 @@ def resolve_material(name, index, mat_path, props_path, car_id):
             b_a = os.path.basename(arm).lower()
             if "details_int_d" in b_d or "details_int_arm" in b_a or ("interior" in (name or "").lower() and "int" in b_d):
                 spec["interiorEmissive"] = {"diffuse": diffuse, "arm": arm}
+                spec.setdefault("uv", {})["emissive"] = int((spec.get("uv") or {}).get("diffuse", 0) or 0)
     spec["source"]["diffuse"] = diffuse
     spec["source"]["normal"] = normal
     spec["source"]["arm"] = arm
@@ -972,7 +1139,7 @@ def derive_light_emit(workspace, cache_dir, on_rel, mask_rel, state, colors=None
     except OSError:
         mt_mk = 0
     raw = json.dumps({"h": sh, "t": st_, "r": sr, "c": cols}, sort_keys=True, separators=(",", ":"))
-    key = hashlib.sha1(("lightemit|%s|%d|%s|%d|%d|%s" % (on_rel, mt_on, mask_rel, mt_mk, maxsize, raw)).encode("utf-8")).hexdigest()[:20]
+    key = hashlib.sha1(("lightemit3|%s|%d|%s|%d|%d|%s" % (on_rel, mt_on, mask_rel, mt_mk, maxsize, raw)).encode("utf-8")).hexdigest()[:20]
     os.makedirs(cache_dir, exist_ok=True)
     out_png = os.path.join(cache_dir, key + "_emit.png")
     if os.path.exists(out_png):
@@ -997,6 +1164,14 @@ def derive_light_emit(workspace, cache_dir, on_rel, mask_rel, state, colors=None
                 chan = mk.split()[idx]
                 m_rgb = Image.merge("RGB", (chan, chan, chan))
                 part = ImageChops.multiply(on, m_rgb)
+                # Source light sheets are dark linear-ish masks; normalise each active channel's
+                # pattern to full brightness so lamps read clearly when switched on.
+                mx = max(e[1] for e in part.getextrema())
+                if mx > 0:
+                    sc = 255.0 / float(mx)
+                    part = part.point(lambda v, sc=sc: min(255, int(v * sc + 0.5)))
+                else:
+                    continue
                 part = ImageChops.multiply(part, _solid_rgb(on.size, cols[cn]))
                 out = ImageChops.add(out, part)
             tmp = out_png + ".tmp.png"
@@ -1105,3 +1280,265 @@ def derive_alpha_tile(workspace, cache_dir, rel, tiles=16, size=1024, want_alpha
         except Exception:
             Image.new("RGBA" if want_alpha else "RGB", (64, 64), (120, 120, 120, 255) if want_alpha else (128, 128, 255)).save(out_png, "PNG")
             return out_png
+
+
+def _carbon_period_assets(weave="twill"):
+    """Render one seamless weave period at high supersampling.
+
+    Returns (diffuse_period_img, normal_period_img) covering P x P tow cells.
+    The physical model is a woven surface: each warp / weft tow is a rounded ribbon
+    travelling up and down in a sinusoidal over/under run; the visible surface is the
+    upper envelope max(H_weft, H_warp), which gives smooth crests, realistic diagonal
+    twill bands and natural contact creases where tows dive under each other.
+    """
+    twill = (weave != "plain")
+    P = 4 if twill else 2          # tow cells per pattern period
+    res = 512 if twill else 256    # period resolution (128 px per tow)
+    twopi = 2.0 * math.pi
+    heights = [0.0] * (res * res)
+    colors = [None] * (res * res)
+    # orientation shading: tows lying across the light read lighter => classic diagonal bands
+    for py in range(res):
+        y = (py + 0.5) / res * P
+        j = int(y); fy = y - j
+        prof_y = 0.16 + 0.84 * (math.sin(math.pi * fy) ** 0.30)
+        for px in range(res):
+            x = (px + 0.5) / res * P
+            i = int(x); fx = x - i
+            prof_x = 0.16 + 0.84 * (math.sin(math.pi * fx) ** 0.30)
+            # weft (horizontal tow in row j) is over when (i + j) mod P < P/2.
+            # Pure sinusoidal over/under travel keeps the tow surface a smooth cascade
+            # (no flat-topped blocks): crests glide over each other like real twill.
+            s_w = (x + j) % P
+            gw = math.cos(twopi * (s_w - 0.25 * P) / P)
+            fw = 0.5 + 0.5 * gw
+            # warp (vertical tow in column i) is up in the complementary half
+            t_p = (y + i) % P
+            gv = math.cos(twopi * (t_p - 0.75 * P) / P)
+            fv = 0.5 + 0.5 * gv
+            # shallow ribbons: crests barely clear the under tow, so the weave reads as
+            # woven cloth (flatter, fine seams) rather than puffy basket blocks
+            hw = prof_y * (0.74 + 0.26 * fw)
+            hv = prof_x * (0.74 + 0.26 * fv)
+            if hw >= hv:
+                h = hw; cross = fy; along = x; weft_on = True
+            else:
+                h = hv; cross = fx; along = y; weft_on = False
+            # fine fibre-bundle striations running along the visible tow (very subtle:
+            # real carbon tows are near-black filaments, the sheen comes from gloss & normals)
+            fib = (0.50 * math.sin(cross * twopi * 17.0 + 1.4 * math.sin(along * twopi * 2.0 / P + cross * 6.0))
+                   + 0.34 * math.sin(cross * twopi * 37.0 + 0.9 * math.sin(along * twopi / P + 2.0) + 1.1)
+                   + 0.16 * math.sin(cross * twopi * 7.0 + 0.8))
+            hs = h if h < 1.0 else 1.0
+            # nearly uniform charcoal base: the weave reads through the normal map / clearcoat
+            # reflections, just like real carbon — only a whisper of orientation sheen
+            # anisotropic satin sheen: soft highlight running along the visible tow, with
+            # alternating light/dark glides along its length (the signature carbon look)
+            crown = max(0.0, min(1.0, (prof_y if weft_on else prof_x) - 0.2) / 0.8)
+            glide = 0.5 + 0.5 * math.cos(twopi * (2.0 * along / P) + (0.9 if weft_on else 2.4))
+            orient = 1.045 if weft_on else 0.965
+            crest = max(0.0, min(1.0, (hs - 0.20) / 0.74))
+            lum = (0.74 + 0.26 * (crest ** 0.92)) * orient
+            lum *= 1.0 + (0.12 * fib + 0.19 * (glide - 0.5) * crown) * crest
+            # subtle resin seams at tow edges + contact shadow where a tow dives under
+            seam = max(0.0, min(1.0, (hs - 0.10) / 0.26))
+            ao = 0.76 + 0.24 * seam
+            lum = min(1.10, max(0.0, lum)) * ao
+            heights[py * res + px] = h
+            colors[py * res + px] = lum
+    return res, P, heights, colors
+
+
+def _carbon_sheet(cache_dir, color1, color2, tiles, size, weave, kind):
+    """Build (and cache) a pre-tiled carbon-fibre diffuse or normal map sheet."""
+    weave = weave if weave in CARBON_WEAVES else "twill"
+    c1 = tuple(int(color1[i:i + 2], 16) for i in (1, 3, 5))
+    c2 = tuple(int(color2[i:i + 2], 16) for i in (1, 3, 5))
+    key = hashlib.sha1(("carbon8|%s|%s|%d|%s" % (color1.lower(), color2.lower(), size, weave)).encode("utf-8")).hexdigest()[:20]
+    os.makedirs(cache_dir, exist_ok=True)
+    out_d = os.path.join(cache_dir, key + "_carbon_d.png")
+    out_n = os.path.join(cache_dir, key + "_carbon_n.png")
+    want = out_n if kind == "normal" else out_d
+    if os.path.exists(want):
+        return want
+    with _cache_lock:
+        if os.path.exists(want):
+            return want
+        res, P, heights, lums = _carbon_period_assets(weave)
+        # ---- diffuse period ----
+        dimg = Image.new("RGB", (res, res))
+        dpix = dimg.load()
+        for idx in range(res * res):
+            lr = lums[idx]
+            # extrapolate a touch above 1.0 for crisp crest highlights, dark floor in valleys
+            a = max(0.0, min(1.12, lr))
+            r = c2[0] + (c1[0] - c2[0]) * a
+            g = c2[1] + (c1[1] - c2[1]) * a
+            b = c2[2] + (c1[2] - c2[2]) * a
+            dpix[idx % res, idx // res] = (
+                max(0, min(255, int(r + 0.5))),
+                max(0, min(255, int(g + 0.5))),
+                max(0, min(255, int(b + 0.5))),
+            )
+        # ---- normal period from the height field (OpenGL +Y) ----
+        nimg = Image.new("RGB", (res, res))
+        npix = nimg.load()
+        k = 0.24 * res / (2.0 * P)
+        # crease sharpening: slightly sharpen valleys so normal catches resin gaps
+        hs = [max(0.0, min(1.0, h)) ** 0.88 for h in heights]
+        for py in range(res):
+            r0 = ((py - 1) % res) * res; r1 = ((py + 1) % res) * res; rc = py * res
+            for px in range(res):
+                xm = (px - 1) % res; xp = (px + 1) % res
+                dx = (hs[rc + xp] - hs[rc + xm]) * k
+                dy = (hs[r1 + px] - hs[r0 + px]) * k
+                nx = -dx; ny = dy; nz = 1.0
+                inv = 1.0 / math.sqrt(nx * nx + ny * ny + nz * nz)
+                npix[px, py] = (
+                    int(127.5 + 127.5 * nx * inv + 0.5),
+                    int(127.5 + 127.5 * ny * inv + 0.5),
+                    int(127.5 + 127.5 * nz * inv + 0.5),
+                )
+        # ---- assemble a dense cloth tile: 16x16 weave repeats (64x64 tows twill / 32x32 plain)
+        # per generated sheet; the "预平铺次数" slider then repeats this dense tile on UV2 ----
+        repn = 16
+        if repn > 1:
+            def _repeat(im):
+                u = Image.new("RGB", (res * repn, res * repn))
+                for ry in range(repn):
+                    for rx in range(repn):
+                        u.paste(im, (rx * res, ry * res))
+                return u
+            dimg = _repeat(dimg); nimg = _repeat(nimg)
+        # ---- final sheet: a single seamless cloth tile (the repeat count is applied by the
+        # preview's texture.repeat and Blender's UV mapping node, keeping full crisp detail) ----
+        outs = {}
+        for kd, src, rs in (("diffuse", dimg, Image.LANCZOS), ("normal", nimg, Image.BICUBIC)):
+            out = src.resize((size, size), rs)
+            dst = out_d if kd == "diffuse" else out_n
+            tmp = dst + ".tmp.png"
+            out.save(tmp, "PNG", optimize=True)
+            os.replace(tmp, dst)
+            outs[kd] = dst
+    return outs[kind]
+
+
+def _csr2_carbon_sheet(cache_dir, pattern, size, kind):
+    """Build (and cache) diffuse + normal maps from a bundled carbon/kevlar texture set."""
+    info = CARBON_PATTERNS.get(pattern)
+    if not info or info.get("procedural"):
+        raise ValueError("unknown bundled carbon pattern: %r" % (pattern,))
+    try:
+        size = max(128, min(4096, int(round(float(size or 1024)))))
+    except Exception:
+        size = 1024
+    kind = "normal" if str(kind).lower().startswith("n") else "diffuse"
+    key = hashlib.sha1(("csr2v1|%s|%d" % (pattern, size)).encode("utf-8")).hexdigest()[:20]
+    os.makedirs(cache_dir, exist_ok=True)
+    out_d = os.path.join(cache_dir, key + "_csr_d.png")
+    out_n = os.path.join(cache_dir, key + "_csr_n.png")
+    want = out_n if kind == "normal" else out_d
+    if os.path.exists(want):
+        return want
+    with _cache_lock:
+        if os.path.exists(want):
+            return want
+        adir = _carbon_asset_dir()
+        dpath = adir / info["diffuse"]
+        mpath = adir / info["mask"]
+        if not dpath.is_file() or not mpath.is_file():
+            raise FileNotFoundError("missing bundled carbon texture: %s" % dpath)
+        # ---- diffuse: official weave colour (slight gain so dark charcoal reads under studio light) ----
+        dim = Image.open(dpath).convert("RGB")
+        gain = float(info.get("gain", 1.0))
+        if abs(gain - 1.0) > 1e-3:
+            dim = dim.point(lambda v: max(0, min(255, int(v * gain + 0.5))))
+        dimg = dim.resize((size, size), Image.LANCZOS)
+        # ---- relief mask -> tangent-space normal map ----
+        # The "Material / MaterialOpacity" PNG is not a normal map: R is a constant material id,
+        # B is constant 1 and G carries the woven relief / masking pattern. We normalise G and
+        # convert its gradient into a wrap-around normal map (OpenGL +Y), auto-scaled so the
+        # weave slopes read crisp without blowing out.
+        mim = Image.open(mpath).convert("RGB").split()[1]
+        lo, hi = mim.getextrema()
+        rng = max(1, hi - lo)
+        mim = mim.point(lambda v: int(max(0, min(255, (v - lo) * 255.0 / rng + 0.5))))
+        NR = 256
+        h = mim.resize((NR, NR), Image.BICUBIC)
+        hp = h.load()
+        # first pass: gradients, collect slope magnitudes for auto-scaling
+        slopes = []
+        raw = [[[0.0, 0.0] for _ in range(NR)] for _ in range(NR)]
+        for y in range(NR):
+            ym = (y - 1) % NR; yp = (y + 1) % NR
+            for x in range(NR):
+                xm = (x - 1) % NR; xp = (x + 1) % NR
+                dx = (hp[xp, y] - hp[xm, y]) / 255.0
+                dy = (hp[x, yp] - hp[x, ym]) / 255.0
+                raw[y][x][0] = dx; raw[y][x][1] = dy
+                if (x & 3) == 0 and (y & 3) == 0:
+                    slopes.append(math.hypot(dx, dy))
+        slopes.sort()
+        p90 = slopes[int(len(slopes) * 0.90)] if slopes else 0.1
+        kk = float(info.get("relief", 1.0)) * 0.85 / max(p90, 0.02)
+        nimg = Image.new("RGB", (NR, NR))
+        npix = nimg.load()
+        for y in range(NR):
+            for x in range(NR):
+                nx = -raw[y][x][0] * kk
+                ny = raw[y][x][1] * kk
+                nz = 1.0
+                inv = 1.0 / math.sqrt(nx * nx + ny * ny + nz * nz)
+                npix[x, y] = (
+                    int(127.5 + 127.5 * nx * inv + 0.5),
+                    int(127.5 + 127.5 * ny * inv + 0.5),
+                    int(127.5 + 127.5 * nz * inv + 0.5),
+                )
+        nout = nimg.resize((size, size), Image.BICUBIC)
+        # write both maps (normal first so sibling exists too)
+        for dst, img, rs in ((out_d, dimg, None), (out_n, nout, None)):
+            tmp = dst + ".tmp.png"
+            img.save(tmp, "PNG", optimize=True)
+            os.replace(tmp, dst)
+        return want
+
+
+def derive_carbon_texture(cache_dir, color1="#575757", color2="#424242", tiles=16, size=1024, finish="gloss", weave="twill", kind="diffuse"):
+    """Procedural carbon-fibre material maps.
+
+    Generates a physically-inspired woven surface at high supersampling as one seamless
+    cloth tile (``size x size``, UV2). ``tiles`` is accepted for API compatibility but the
+    repeat count is applied at sampling time (preview texture.repeat / Blender mapping scale)
+    so detail stays crisp at any repeat count. ``finish`` selects the material response
+    (gloss / satin / matte, applied by preview & Blender); ``weave`` picks 2x2 twill or
+    1x1 plain. ``kind`` is ``diffuse`` or ``normal``.
+    """
+    def _hex(h, fb):
+        if isinstance(h, str) and re.match(r"^#[0-9a-fA-F]{6}$", h.strip()):
+            return h.strip().lower()
+        return fb
+    color1 = _hex(color1, "#575757"); color2 = _hex(color2, "#424242")
+    try: tiles = max(1, min(128, int(round(float(tiles or 1)))))
+    except Exception: tiles = 16
+    try: size = max(128, min(4096, int(round(float(size or 1024)))))
+    except Exception: size = 1024
+    taste = finish if finish in CARBON_FINISHES else "gloss"
+    w = weave if weave in CARBON_WEAVES else "carbon1"
+    kind = "normal" if str(kind).lower().startswith("n") else "diffuse"
+    pinfo = CARBON_PATTERNS.get(w) or {}
+    if not pinfo.get("procedural"):
+        try:
+            return _csr2_carbon_sheet(cache_dir, w, size, kind)
+        except Exception as e:
+            print("[garage] bundled carbon texture warning:", e, flush=True)
+            # fall back to the procedural weave if assets are unavailable
+            w = "twill"
+    try:
+        return _carbon_sheet(cache_dir, color1, color2, tiles, size, w, kind)
+    except Exception as e:
+        print("[garage] carbon generation warning:", e, flush=True)
+        os.makedirs(cache_dir, exist_ok=True)
+        fb = os.path.join(cache_dir, "carbon_fallback_%s_%d.png" % (kind, size))
+        if not os.path.exists(fb):
+            Image.new("RGB", (size, size), (52, 52, 54) if kind == "diffuse" else (128, 128, 255)).save(fb, "PNG")
+        return fb
