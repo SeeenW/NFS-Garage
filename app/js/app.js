@@ -81,7 +81,7 @@ const S = {
   tab: 'parts', presetId: null, presetName: '', viewer: null,
   exportJob: null, exportLabel: '', pollTimer: null, rebuildSeq: 0, rebuildTimer: null,
   availableAnims: [], currentAnimId: '',
-  scene: null, scenePresets: [], settingsOpen: false, doors: { L: false, R: false },
+  scene: null, scenePresets: [], settingsOpen: false, doors: { L: false, R: false }, toggles: { roof: false, wing: false },
   photoMode: false, photo: null, engineOn: false, theme: { mode: 'dark', accent: '#ff5b1f' },
   doorAnimCache: null,
   animSlots: [], defaultPresetId: null, hdriFiles: null, hdriDir: '', hdriParent: '', hdriError: '', hdriPicking: false,
@@ -854,6 +854,7 @@ class Viewer {
     this.smokeTimer = 0; this.engineOn = false; this.backfireFlash = 0;
     this.steerAngle = 0;
     this.doorStates = { L: null, R: null };
+    this.toggleStates = { roof: null, wing: null };
     this.layers = []; this._layerSeq = 0; this._seqToken = 0; this._glowSprites = [];
     this.photo = { active: false, keys: {}, drag: null, fov: 34, focus: 6 };
     this._smokeTex = null;
@@ -1673,6 +1674,7 @@ class Viewer {
       if (this.onAnimFrame && this.anim && this.anim.anim) this.onAnimFrame(this.animInfo());
     }
     this._tickDoors(dt, now);
+    this._tickToggles(dt, now);
     this._tickParticles(dt, now);
     this._tickGlowSprites();
     this._tickPhoto(dt);
@@ -1720,6 +1722,12 @@ class Viewer {
         if (st) s += '|d' + k + (st.t || 0).toFixed(4) + (st.playing ? 'p' : '') + (st.target || 0);
       }
     }
+    if (this.toggleStates) {
+      for (const k of ['roof', 'wing']) {
+        const st = this.toggleStates[k];
+        if (st) s += '|t' + k + (st.t || 0).toFixed(4) + (st.playing ? 'p' : '') + (st.target || 0);
+      }
+    }
     s += '|p' + this.particles.length + (this.engineOn ? 'e' : '') + (this.backfireFlash > 0 ? 'b' : '');
     s += '|st' + f(this.steerAngle || 0);
     s += '|L' + JSON.stringify(this.lightState || {}) + JSON.stringify(this.lightColors || {});
@@ -1737,6 +1745,7 @@ class Viewer {
     if (this.anim) s += '|' + (this.anim.time || 0).toFixed(4);
     if (this.layers) for (const L of this.layers) s += '|' + (L.time || 0).toFixed(4);
     if (this.doorStates) for (const k of ['L', 'R']) { const st = this.doorStates[k]; if (st) s += '|' + (st.t || 0).toFixed(4); }
+    if (this.toggleStates) for (const k of ['roof', 'wing']) { const st = this.toggleStates[k]; if (st) s += '|' + (st.t || 0).toFixed(4); }
     return s;
   }
 
@@ -2005,7 +2014,13 @@ class Viewer {
     const cacheKey = keyParts.join('|');
     if (this.matCache.has(cacheKey)) return this.matCache.get(cacheKey);
 
-    const maps = plateTex ? Object.assign({}, spec.maps || {}, { diffuse: plateTex.url }) : Object.assign({}, spec.maps || {});
+    const maps = Object.assign({}, spec.maps || {});
+    if (plateTex) {
+      maps.diffuse = plateTex.url;
+      // swap the companion normal / ARM maps when the selected plate artwork ships them
+      if (plateTex.normalUrl) maps.normal = plateTex.normalUrl;
+      if (plateTex.armUrl) maps.arm = plateTex.armUrl;
+    }
     if (alphaTile) {
       const tu = this._alphaTileUrls(spec, alphaTile);
       if (tu.diffuse) maps.diffuse = tu.diffuse;
@@ -3128,6 +3143,7 @@ class Viewer {
     this._glassMeshes = [];
     this.wheelRigs = [];
     this.doorStates = { L: null, R: null };
+    this.toggleStates = { roof: null, wing: null };
     if (this.tireShadowGroup) { this.tireShadowGroup.visible = false; for (const m of this.tireShadowGroup.children) m.visible = false; }
     if (this.contactShadow) this.contactShadow.visible = false;
     this.carGroup.position.set(0, 0, 0);
@@ -3379,7 +3395,7 @@ class Viewer {
     }
     this.anim.active = !!this.anim.anim;
     if (this.anim.anim && this.anim.parsed) this.applyAnimationFrame(this.anim.time * this.anim.fps);
-    else { this.doorStates = { L: null, R: null }; this.resetPose(); }
+    else { this.doorStates = { L: null, R: null }; this.toggleStates = { roof: null, wing: null }; this.resetPose(); }
     // lighting fixtures, emissive maps, underglow, exhaust readiness & steering
     this.sceneState = (typeof S !== 'undefined' && S.scene) ? S.scene : this.sceneState;
     this._histValid = false;
@@ -3429,6 +3445,7 @@ class Viewer {
   async prepareAnimations(manifest) {
     this.anim = { anim: null, parsed: null, frames: 0, fps: 30, time: 0, playing: false, speed: 1, loop: false, direction: 1, sideFilter: null, duration: 0, lastTick: 0 };
     this.doorStates = { L: null, R: null };
+    this.toggleStates = { roof: null, wing: null };
     this.rootRig = null;
     this._animToken = (this._animToken || 0) + 1;
     const root = manifest && manifest.skeleton && manifest.skeleton.rootGltf;
@@ -3589,6 +3606,8 @@ class Viewer {
     const dur = Math.max(0.1, parsed.duration);
     const reverse = !!opts.reverse;
     this.doorStates = { L: null, R: null };
+    this.toggleStates = { roof: null, wing: null };
+    if (typeof S !== 'undefined' && S.toggles) S.toggles = { roof: false, wing: false };
     this._seqToken = (this._seqToken || 0) + 1;
     for (const L of (this.layers || [])) { const r = L._resolve; L._resolve = null; if (r) r(L); }
     this.layers = [];
@@ -3624,6 +3643,23 @@ class Viewer {
       }
       this.applyDoorPose();
     }
+    if (this.toggleStates && (this.toggleStates.roof || this.toggleStates.wing)) {
+      for (const k of ['roof', 'wing']) {
+        const st = this.toggleStates[k];
+        if (!st) continue;
+        const fresh = ((this.manifest && this.manifest.animations) || []).find((a) => a.id === st.anim.id);
+        if (fresh) st.anim = fresh;
+        st.parsed = this.animCache.get(st.anim.id) || await this._loadParsedAnim(st.anim);
+        const tws = [];
+        for (const tid of (st.anim.syncWith || [])) {
+          const tp = this.animCache.get(tid);
+          const ta = ((this.manifest && this.manifest.animations) || []).find((x) => x.id === tid);
+          if (tp && ta) tws.push({ anim: ta, parsed: tp });
+        }
+        st.twins = tws;
+      }
+      if (!(this.anim && this.anim.anim)) this.applyDoorPose();
+    }
     for (const L of (this.layers || [])) {
       if (L.anim && L.anim.id === animId) {
         const fresh2 = ((this.manifest && this.manifest.animations) || []).find((a) => a.id === animId) || L.anim;
@@ -3641,7 +3677,8 @@ class Viewer {
     this.layers = [];
     this.anim = { anim: null, parsed: null, frames: 0, fps: 30, time: 0, playing: false, speed: 1, loop: false, direction: 1, sideFilter: null, duration: 0, lastTick: 0 };
     this.doorStates = { L: null, R: null };
-    if (typeof S !== 'undefined') S.doors = { L: false, R: false };
+    this.toggleStates = { roof: null, wing: null };
+    if (typeof S !== 'undefined') { S.doors = { L: false, R: false }; S.toggles = { roof: false, wing: false }; }
     this.resetPose();
     if (this.onAnimFrame) this.onAnimFrame(this.animInfo());
     if (this.onSlotsChange) this.onSlotsChange();
@@ -3776,6 +3813,62 @@ class Viewer {
     this.doorStates[side] = { anim, parsed, side, t: startT, target: open ? dur : 0, dur, playing: true, speed: Math.max(0.2, speed || 1), bones };
     this.applyDoorPose();
     return true;
+  }
+
+  /* --------------------- convertible roof / active wing --------------------- */
+  async playToggle(kind, anim, open, speed = 1.0) {
+    if (!anim || !kind) return false;
+    let parsed;
+    try { parsed = await this._loadParsedAnim(anim); } catch (e) { console.error(e); toast('动画读取失败：' + e.message, 'err'); return false; }
+    await this._loadSyncTwins(anim);
+    this._stopPrimaryOnly();
+    const dur = Math.max(0.1, parsed.duration);
+    const existing = this.toggleStates ? this.toggleStates[kind] : null;
+    const cur = existing && existing.anim.id === anim.id ? existing : null;
+    const startT = cur ? existing.t : (open ? 0 : dur);
+    const twins = [];
+    for (const tid of (anim.syncWith || [])) {
+      const tp = this.animCache.get(tid);
+      const ta = ((this.manifest && this.manifest.animations) || []).find((x) => x.id === tid);
+      if (tp && ta) twins.push({ anim: ta, parsed: tp });
+    }
+    if (!this.toggleStates) this.toggleStates = { roof: null, wing: null };
+    this.toggleStates[kind] = { anim, parsed, twins, t: startT, target: open ? dur : 0, dur, playing: true, speed: Math.max(0.2, speed || 1) };
+    this.applyDoorPose();
+    return true;
+  }
+
+  _tickToggles(dt, now) {
+    const ts = this.toggleStates;
+    if (!ts) return;
+    let any = false, active = false;
+    for (const k of ['roof', 'wing']) {
+      const st = ts[k];
+      if (!st) continue;
+      any = true;
+      if (!st.playing) continue;
+      active = true;
+      // play at the clip's natural 30 fps rate (long roof folds take their real duration;
+      // 2-frame instant swaps finish in ~0.12 s)
+      const total = Math.max(0.12, st.dur);
+      const step = (st.dur / total) * dt * (st.speed || 1);
+      if (st.target >= st.t) st.t = Math.min(st.target, st.t + step);
+      else st.t = Math.max(st.target, st.t - step);
+      if (Math.abs(st.t - st.target) < 1e-4) { st.t = st.target; st.playing = false; }
+      if (typeof S !== 'undefined' && S.toggles) S.toggles[k] = st.target > 0 ? st.t > 0.001 : st.t > st.dur * 0.5;
+    }
+    if (any && active) this.applyDoorPose();
+  }
+
+  _applyTogglesPose() {
+    const ts = this.toggleStates;
+    if (!ts) return;
+    for (const k of ['roof', 'wing']) {
+      const st = ts[k];
+      if (!st || !st.parsed) continue;
+      this._applyTrackPose(st.parsed, st.t, null, { anim: st.anim });
+      for (const tw of (st.twins || [])) this._applyTrackPose(tw.parsed, st.t, null, { anim: tw.anim });
+    }
   }
 
   _tickDoors(dt, now) {
@@ -3913,6 +4006,7 @@ class Viewer {
       applyTwins(L.anim, L.time);
     }
     this._applyDoorsPoseOnly();
+    this._applyTogglesPose();
     this._applySteering();
     this.scene.updateMatrixWorld(true);
   }
@@ -6921,7 +7015,7 @@ async function selectCar(id) {
     S.cfg = clone(m.defaultConfig);
     ensureAllCfg();
     S.tab = 'parts';
-    S.doors = { L: false, R: false }; S.engineOn = false; S.currentAnimId = '';
+    S.doors = { L: false, R: false }; S.toggles = { roof: false, wing: false }; S.engineOn = false; S.currentAnimId = '';
     S.defaultPresetId = null;
     loadAnimSlots();
     if (S.carId !== id) return;
@@ -7166,7 +7260,7 @@ function bindAnimEvents() {
     const loop = S.scene && S.scene.animStopEnd === false;
     const ok = await S.viewer.playAnimation(a, true, { loop });
     if (!ok) { $('#animSelect').value = ''; S.currentAnimId = ''; }
-    S.doors = { L: false, R: false };
+    S.doors = { L: false, R: false }; S.toggles = { roof: false, wing: false };
     updateAnimTuneUI();
     if (S.settingsOpen) renderScenePanel();
   });
@@ -7189,7 +7283,7 @@ function bindAnimEvents() {
       $('#animSelect').value = first.id;
       updateAnimTuneUI();
       const loop = S.scene && S.scene.animStopEnd === false;
-      S.doors = { L: false, R: false };
+      S.doors = { L: false, R: false }; S.toggles = { roof: false, wing: false };
       S.viewer.playAnimation(first, true, { loop });
       if (S.settingsOpen) renderScenePanel();
     } else {
@@ -7239,6 +7333,23 @@ function doorAnimFor(side) {
   const list = (S.availableAnims || []).filter((a) => a.doorSides && a.doorSides[side] && a.doorSides[side].length);
   if (!list.length) return null;
   return list.find((a) => /door|车门/i.test((a.name || '') + (a.label || ''))) || list[0];
+}
+/* convertible roof (敞篷) and active rear wing (尾翼) toggle animations */
+function roofAnimFor() {
+  const list = (S.availableAnims || []).filter((a) => (a.group === 'car' || !a.group)
+    && /敞篷/.test(a.label || '') && !/车窗/.test(a.label || ''));
+  if (!list.length) return null;
+  // longest timeline = the real fold/unfold cycle (skips brief helper tracks)
+  return list.slice().sort((a, b) => (b.frames || 0) - (a.frames || 0) || (b.activeBones || []).length - (a.activeBones || []).length)[0];
+}
+function wingAnimFor() {
+  const list = (S.availableAnims || []).filter((a) => (a.group === 'car' || !a.group)
+    && (/尾翼/.test(a.label || '') || /DRS/i.test(a.label || '')) && !/敞篷/.test(a.label || ''));
+  if (!list.length) return null;
+  // prefer a dedicated wing raise/lower over a DRS flap track; then the more complete timeline
+  const wingOnly = list.filter((a) => /尾翼/.test(a.label || '') && !/DRS/i.test(a.label || ''));
+  const pool = wingOnly.length ? wingOnly : list;
+  return pool.slice().sort((a, b) => (b.frames || 0) - (a.frames || 0) || (b.activeBones || []).length - (a.activeBones || []).length)[0];
 }
 
 function spSliderRow(label, attrs, val, lo, hi, step, unit, disp) {
@@ -7339,6 +7450,7 @@ function renderScenePanel() {
   const info = lightFixtureInfo(S.cfg);
   const ls = sc.lights;
   const doorL = doorAnimFor('L'), doorR = doorAnimFor('R');
+  const roofA = roofAnimFor(), wingA = wingAnimFor();
   const animList = S.availableAnims || [];
   const animOpts = ['<option value="">静态预览（不播放）</option>', ...animList.map((a) => `<option value="${esc(a.id)}" ${S.currentAnimId === a.id ? 'selected' : ''}>${esc(a.label)}${animOptTag(a)} · ${a.frames} 帧</option>`)].join('');
   const exhaustReady = info.exhaust.ready;
@@ -7349,9 +7461,16 @@ function renderScenePanel() {
   };
   const doorBtn = (side, anim) => {
     const open = !!S.doors[side];
-    const ok = !!anim && S.manifest.fixtures != null;
     return `<button class="fp-mini ${open ? 'active' : ''}" data-door-side="${side}" data-door-act="${open ? 'close' : 'open'}" ${anim ? '' : 'disabled title="该车没有可用的车门动画"'}>${LIGHT_NAMES_DOOR[side]}：${open ? '关闭' : '打开'}</button>`;
   };
+  const toggleBtn = (kind, anim, span) => {
+    if (!anim) return '';
+    const open = !!(S.toggles && S.toggles[kind]);
+    const text = kind === 'roof' ? `敞篷车顶：${open ? '关闭' : '打开'}` : `尾翼：${open ? '收起' : '升起'}`;
+    const tip = kind === 'roof' ? '正放敞篷动画并停在末帧（打开）/ 倒放回起始帧（关闭），组合动画自动同步' : '正放尾翼动画并停在末帧（升起）/ 倒放回起始帧（收起）';
+    return `<button class="fp-mini ${open ? 'active' : ''}" data-toggle-kind="${kind}" data-toggle-act="${open ? 'close' : 'open'}" title="${esc(tip)}" ${span ? 'style="grid-column:1/-1"' : ''}>${text}</button>`;
+  };
+  const tglBtns = (roofA ? toggleBtn('roof', roofA, !wingA) : '') + (wingA ? toggleBtn('wing', wingA, !roofA) : '');
   const envs = [['dark', '暗棚'], ['dawn', '清晨'], ['day', '白昼'], ['dusk', '傍晚'], ['midnight', '午夜']];
   const steer = Math.round((Number(S.cfg.steer.angle) || 0) * 10) / 10;
   const accentPresets = ['#ff5b1f', '#ffcb3d', '#55e6a5', '#4f8fd6', '#b06bff', '#ff4f8b'];
@@ -7374,7 +7493,8 @@ function renderScenePanel() {
     <div class="fp-sec">
       <div class="fp-sec-head"><div class="fp-sec-title"><span>02</span>车门与动画</div><span class="fp-tag">${sc.animStopEnd !== false ? '播完即停' : '循环'}</span></div>
       <div class="fp-grid2">${doorBtn('L', doorL)}${doorBtn('R', doorR)}</div>
-      <p class="fp-note">两侧车门分别控制：打开=正放该侧车门动画并停在末帧，关闭=倒放回起始帧；互不影响（只驱动所选侧的门骨骼）。</p>
+      ${tglBtns ? `<div class="fp-grid2" style="margin-top:6px">${tglBtns}</div>` : ''}
+      <p class="fp-note">两侧车门分别控制：打开=正放该侧车门动画并停在末帧，关闭=倒放回起始帧；互不影响（只驱动所选侧的门骨骼）。${tglBtns ? ' 敞篷车顶 / 尾翼同理：打开（升起）=正放停在末帧，关闭（收起）=倒放回起始帧；由多段配合的动画（如软顶 + 后舱盖）会自动同步驱动伴随动画。' : ''}</p>
       <div class="fp-row" style="margin-top:9px"><select class="fp-select" id="spAnimSelect" style="flex:1">${animOpts}</select></div>
       <div class="fp-grid4" style="margin-top:6px">
         <button class="fp-mini" data-sp-anim="play" ${S.currentAnimId ? '' : 'disabled'}>▶ 正放</button>
@@ -7753,6 +7873,21 @@ function bindScenePanelEvents() {
     }
     const lt = t.closest('[data-light-toggle]');
     if (lt) { applyLightToggle(lt.dataset.lightToggle); return; }
+    const tgl = t.closest('[data-toggle-kind]');
+    if (tgl) {
+      const kind = tgl.dataset.toggleKind, open = tgl.dataset.toggleAct === 'open';
+      const anim = kind === 'roof' ? roofAnimFor() : wingAnimFor();
+      if (!anim) { toast(kind === 'roof' ? '该车没有可用的敞篷动画' : '该车没有可用的尾翼动画', 'err'); return; }
+      S.currentAnimId = anim.id;
+      const sel0 = $('#animSelect'); if (sel0) sel0.value = anim.id;
+      updateAnimTuneUI();
+      const ok = await S.viewer.playToggle(kind, anim, open, 1.0);
+      if (ok) {
+        S.toggles[kind] = open;
+        renderScenePanel();
+      }
+      return;
+    }
     const door = t.closest('[data-door-side]');
     if (door) {
       const side = door.dataset.doorSide, open = door.dataset.doorAct === 'open';
@@ -7773,7 +7908,7 @@ function bindScenePanelEvents() {
     if (spAnim) {
       const act = spAnim.dataset.spAnim;
       if (act === 'stop') {
-        S.viewer.stopAnimation(); S.doors = { L: false, R: false }; S.engineOn = S.engineOn;
+        S.viewer.stopAnimation(); S.doors = { L: false, R: false }; S.toggles = { roof: false, wing: false }; S.engineOn = S.engineOn;
         renderScenePanel(); return;
       }
       const sel = $('#spAnimSelect');
@@ -7784,7 +7919,7 @@ function bindScenePanelEvents() {
       const loop = S.scene.animStopEnd === false;
       const ok = await S.viewer.playAnimation(anim, true, { reverse: act === 'reverse', loop });
       if (ok) {
-        S.doors = { L: false, R: false };
+        S.doors = { L: false, R: false }; S.toggles = { roof: false, wing: false };
         const barSel = $('#animSelect'); if (barSel && barSel.value !== anim.id) barSel.value = anim.id;
         const cb = $('#animLoop'); if (cb) cb.checked = loop;
         updateAnimTuneUI(); renderScenePanel();
@@ -7895,7 +8030,7 @@ function bindScenePanelEvents() {
       S.currentAnimId = t.value;
       const barSel = $('#animSelect'); if (barSel) barSel.value = t.value;
       updateAnimTuneUI();
-      if (!t.value) { S.viewer.stopAnimation(); S.doors = { L: false, R: false }; renderScenePanel(); return; }
+      if (!t.value) { S.viewer.stopAnimation(); S.doors = { L: false, R: false }; S.toggles = { roof: false, wing: false }; renderScenePanel(); return; }
       const anim = (S.availableAnims || []).find((a) => a.id === t.value);
       if (anim) S.viewer.playAnimation(anim, true, { loop: S.scene.animStopEnd === false });
       renderScenePanel(); return;

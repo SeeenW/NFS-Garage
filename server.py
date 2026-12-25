@@ -1383,7 +1383,8 @@ def build_plan(m, cfg, options, job_id, label):
         spec["blenderFiles"] = tex_files
         materials[mn] = spec
 
-    # Plate face texture variant: same model/material but diffuse swapped to the chosen artwork.
+    # Plate face texture variant: same model/material with diffuse swapped to the chosen artwork;
+    # its companion normal / ARM maps (when the artwork ships them) swap in too.
     if plate_tex_sel:
         for mn in sorted(plate_base_mats):
             base_spec = materials.get(mn)
@@ -1397,6 +1398,18 @@ def build_plan(m, cfg, options, job_id, label):
             p_img, _mime = convert_texture(str(ws), str(TEX_CACHE), plate_tex_sel["file"], maxsize=2048,
                                            want_alpha=False, quality=92)
             vs.setdefault("blenderFiles", {})["diffuse"] = p_img
+            for _slot, _uk in (("normal", "normal"), ("arm", "arm")):
+                _rel = plate_tex_sel.get(_slot)
+                if not _rel:
+                    continue
+                vs.setdefault("files", {})[_slot] = _rel
+                vs.setdefault("maps", {})[_slot] = plate_tex_sel.get(_uk + "Url") or ("/api/tex?p=" + urllib.parse.quote(_rel))
+                try:
+                    _img, _m = convert_texture(str(ws), str(TEX_CACHE), _rel, maxsize=2048,
+                                               want_alpha=False, quality=92)
+                    vs.setdefault("blenderFiles", {})[_slot] = _img
+                except Exception:
+                    pass
             materials["%s__pt" % mn] = vs
 
     # Custom glass colours are baked per mask channel (G=front lamp glass, B=rear lamp glass,

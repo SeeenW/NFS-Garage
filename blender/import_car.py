@@ -135,7 +135,21 @@ def gltf_point_to_bl(p):
     return C_GLTF2BL @ Vector(p)
 
 
-def build_armature(root_gltf_path):
+def plan_pose_matrix(plan):
+    """Rigid resting pose applied to the exported car (lift / tyre-based pitch), in Blender frame.
+
+    Mirrors the ``carPose`` block used when placing parts and wheels in build(); fixture anchors
+    and car light objects must be transformed by the same matrix or they end up below the body.
+    """
+    cp = (plan or {}).get("carPose") or {}
+    qv = cp.get("quat") or [0.0, 0.0, 0.0, 1.0]
+    tv = cp.get("translation") or [0.0, 0.0, 0.0]
+    q_g = Quaternion((float(qv[3]), float(qv[0]), float(qv[1]), float(qv[2])))
+    M_g = Matrix.Translation((float(tv[0]), float(tv[1]), float(tv[2]))) @ q_g.to_matrix().to_4x4()
+    return C_GLTF2BL @ M_g @ C_GLTF2BL.inverted()
+
+
+def build_armature(root_gltf_path, extra_gltf_paths=None):
     with open(root_gltf_path, "r", encoding="utf-8") as f:
         j = json.load(f)
     nodes, worlds, order = gltf_worlds(j)
@@ -182,6 +196,60 @@ def build_armature(root_gltf_path):
             t = M.translation
             eb.head = t
             eb.tail = t + Vector((0, 0, 0.15))
+    # ---- accessory skin skeletons -----------------------------------------------------------
+    # Some parts carry their own skin skeleton instead of reusing the root bones: a convertible
+    # soft-top mesh ships Soft_Body + ANC_Softtop_* joints, and its PSA animation only drives
+    # those bones.  Without them in CAR_Rig the mesh cannot deform and the action is skipped.
+    for ep in (extra_gltf_paths or []):
+        try:
+            with open(ep, "r", encoding="utf-8") as f:
+                ej = json.load(f)
+        except Exception:
+            continue
+        enodes, eworlds, eorder = gltf_worlds(ej)
+        joints = set()
+        for sk in (ej.get("skins") or []):
+            for ji in (sk.get("joints") or []):
+                if isinstance(ji, int) and 0 <= ji < len(enodes):
+                    joints.add(ji)
+        if not joints:
+            continue
+        epar = {}
+        for i, nn in enumerate(enodes):
+            for c in nn.get("children", []):
+                epar[c] = i
+        needed = set(joints)
+        for ji in list(joints):
+            q_ = epar.get(ji)
+            while q_ is not None and q_ not in needed:
+                needed.add(q_)
+                q_ = epar.get(q_)
+        e_bone = {}   # local extra-glTF node index -> armature bone name (avoid index clashes with the root file)
+        for idx in eorder:
+            if idx not in needed:
+                continue
+            n = enodes[idx]
+            if "mesh" in n:
+                continue
+            name = n.get("name") or ("Node_%d" % idx)
+            if name in ebs:
+                e_bone[idx] = name
+                continue
+            eb = ebs.new(name)
+            e_bone[idx] = name
+            q_ = epar.get(idx)
+            while q_ is not None and q_ not in e_bone:
+                q_ = epar.get(q_)
+            if q_ is not None:
+                eb.parent = ebs[e_bone[q_]]
+                eb.use_connect = False
+            M = to_bl_matrix(eworlds[idx])
+            try:
+                eb.matrix = M
+            except Exception:
+                t = M.translation
+                eb.head = t
+                eb.tail = t + Vector((0, 0, 0.15))
     bpy.ops.object.mode_set(mode="OBJECT")
     arm.select_set(False)
     bone_names = [b.name for b in arm_data.bones]
@@ -812,8 +880,8 @@ def read_psa_full(path):
     return bones, keys, nb, frames
 
 
-def psa_key_to_basis(rest_local_gltf, rest_node, pos, quat, absolute, perm, signs):
-    """PSA keyframe -> Blender pose-bone matrix_basis.
+def psa_desired_local(rest_node, pos, quat, absolute, perm, signs):
+    """PSA keyframe -> desired glTF local transform (relative to the parent node, glTF axes).
 
     Keys are local transforms relative to the parent in glTF/UE axes (cm).  A track is either a
     delta from the rest pose or an absolute local transform (e.g. SU7 rear wing / U9 lights).
@@ -832,21 +900,77 @@ def psa_key_to_basis(rest_local_gltf, rest_node, pos, quat, absolute, perm, sign
         dq.normalize()
     else:
         dq = Quaternion((1.0, 0.0, 0.0, 0.0))
+    if absolute:
+        return Matrix.Translation(dp) @ dq.to_matrix().to_4x4()
     rt = rest_node.get("translation", [0.0, 0.0, 0.0])
     rq_raw = rest_node.get("rotation", [0.0, 0.0, 0.0, 1.0])
     rest_q = Quaternion((rq_raw[3], rq_raw[0], rq_raw[1], rq_raw[2]))
     if rest_q.magnitude > 1e-9:
         rest_q.normalize()
-    if absolute:
-        desired = Matrix.Translation(dp) @ dq.to_matrix().to_4x4()
-    else:
-        q_total = dq @ rest_q
-        q_total.normalize()
-        desired = Matrix.Translation(Vector(rt) + dp) @ q_total.to_matrix().to_4x4()
-    basis_gltf = rest_local_gltf.inverted() @ desired
-    # The armature builder leaves bones with an extra +90deg X roll relative to the pure glTF axes
-    adj = Matrix.Rotation(math.radians(90.0), 4, "X")
-    return adj.inverted() @ C3.to_4x4() @ basis_gltf @ C3.transposed().to_4x4() @ adj
+    q_total = dq @ rest_q
+    q_total.normalize()
+    return Matrix.Translation(Vector(rt) + dp) @ q_total.to_matrix().to_4x4()
+
+
+def collect_anim_skeletons(plan, workspace, rig):
+    """Rest-pose glTF hierarchies for every skeleton the rig drives.
+
+    The root skeleton is scanned first, then each selected part glTF adds the skin joints that are
+    not in the root skeleton yet (convertible soft-top meshes carry their own Soft_Body +
+    ANC_Softtop_* skeleton).  Each hierarchy keeps its glTF parent/child structure, rest locals
+    and rest world matrices so animation poses can be propagated exactly like the preview.
+    """
+    files, seen = [], set()
+    root_rel = plan.get("rootGltf")
+    if root_rel:
+        files.append(root_rel)
+        seen.add(root_rel)
+    for p in (plan.get("parts") or []):
+        rel = p.get("id")
+        if rel and rel not in seen:
+            seen.add(rel)
+            files.append(rel)
+    uncovered = set(b.name for b in rig.data.bones)
+    out = []
+    for rel in files:
+        try:
+            with open(workspace / rel, "r", encoding="utf-8") as f:
+                j = json.load(f)
+        except Exception:
+            continue
+        nodes, worlds, order = gltf_worlds(j)
+        names = [n.get("name") or ("Node_%d" % i) for i, n in enumerate(nodes)]
+        joints = [i for i in order if "mesh" not in nodes[i] and names[i] in uncovered]
+        if not joints:
+            continue
+        par = {}
+        for i, n in enumerate(nodes):
+            for c in n.get("children", []):
+                par[c] = i
+        needed = set(joints)
+        for ji in joints:
+            q = par.get(ji)
+            while q is not None and q not in needed:
+                needed.add(q)
+                q = par.get(q)
+        ident = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+        by_name = {}
+        for ji in joints:
+            if names[ji] not in by_name:
+                by_name[names[ji]] = ji
+        rec = {
+            "rel": rel,
+            "nodes": nodes,
+            "names": names,
+            "order": [i for i in order if i in needed],
+            "par": [par.get(i) for i in range(len(nodes))],
+            "local": [Matrix(node_local_matrix(n)) for n in nodes],
+            "world": [Matrix(worlds.get(i, ident)) for i in range(len(nodes))],
+            "by_name": by_name,
+        }
+        out.append(rec)
+        uncovered -= set(by_name.keys())
+    return out
 
 
 def iter_fcurves(action):
@@ -867,22 +991,14 @@ def build_actions(rig, plan, workspace):
     rig.animation_data_create()
     for pb in rig.pose.bones:
         pb.rotation_mode = "QUATERNION"
-    # root skeleton rest transforms (glTF local matrices) for absolute/delta animation keys
-    rest_nodes, rest_locals = {}, {}
-    root_rel = plan.get("rootGltf")
-    if root_rel:
-        try:
-            with open(workspace / root_rel, "r", encoding="utf-8") as f:
-                rj = json.load(f)
-            rnodes = rj.get("nodes", [])
-            rchildren = {c for n in rnodes for c in n.get("children", [])}
-            for i, n in enumerate(rnodes):
-                nm = n.get("name")
-                if nm and nm not in rest_nodes and "mesh" not in n:
-                    rest_nodes[nm] = n
-                    rest_locals[nm] = Matrix(node_local_matrix(n))
-        except Exception as e:
-            print("[garage] rest skeleton read warning:", e, flush=True)
+    sources = collect_anim_skeletons(plan, workspace, rig)
+    bone_src = {}
+    for rec in sources:
+        for nm, idx in rec["by_name"].items():
+            bone_src.setdefault(nm, (rec, idx))
+    C = C_GLTF2BL
+    Cinv = C_GLTF2BL.inverted()
+    ident = Matrix.Identity(4)
     actions = []
     used_names = set()
     total = len(anims)
@@ -906,8 +1022,8 @@ def build_actions(rig, plan, workspace):
         for sk in ("L", "R"):
             for bn_ in (door_sides.get(sk) or []):
                 side_of_bone[bn_] = sk
-        # detect active bones
-        active = []
+        # tracks per active bone (raw keys -> desired glTF local transforms)
+        tracks = []
         for bi in range(nb):
             moved = False
             for fi in range(frames):
@@ -920,12 +1036,50 @@ def build_actions(rig, plan, workspace):
                 if abs(pos[0]) + abs(pos[1]) + abs(pos[2]) > 0.05 or abs(q[3] + 1) > 0.002 or abs(q[0]) + abs(q[1]) + abs(q[2]) > 0.002:
                     moved = True
                     break
-            if moved and bones[bi] in rig.pose.bones:
-                active.append(bi)
-        if not active:
+            bn = bones[bi]
+            if not moved or bn not in rig.pose.bones or bn not in bone_src:
+                continue
+            rec, ni = bone_src[bn]
+            node = rec["nodes"][ni]
+            bn_perm, bn_signs = rot_perm, rot_signs
+            sf = side_fixes.get(side_of_bone.get(bn, "")) if side_of_bone.get(bn) else None
+            if isinstance(sf, dict) and sorted(sf.get("perm") or []) == [0, 1, 2] and len(sf.get("signs") or []) == 3:
+                bn_perm, bn_signs = list(sf["perm"]), list(sf["signs"])
+            is_abs = bn in abs_bones
+            mats = []
+            for fi in range(frames):
+                off = (fi * nb + bi) * 32
+                k = keys[off:off + 32]
+                if len(k) < 32:
+                    break
+                pos = struct.unpack("<3f", k[:12])
+                quat = struct.unpack("<4f", k[12:28])
+                mats.append(psa_desired_local(node, pos, quat, is_abs, bn_perm, bn_signs))
+            tracks.append({"bn": bn, "rec": rec, "idx": ni, "mats": mats})
+        if not tracks:
             continue
+        # per-bone rest frames (Blender bone rest matrices + skinning hierarchy records)
+        infos = []
+        for tr in tracks:
+            bn = tr["bn"]
+            db = rig.data.bones[bn]
+            pb = rig.pose.bones[bn]
+            rb = db.matrix_local.copy()
+            pdb = db.parent
+            rp = pdb.matrix_local.copy() if pdb is not None else ident
+            if pdb is not None and pdb.name in bone_src:
+                p_rec, p_idx = bone_src[pdb.name]
+            else:
+                p_rec, p_idx = None, None
+            infos.append({
+                "pb": pb, "bn": bn, "rec": tr["rec"], "idx": tr["idx"], "mats": tr["mats"],
+                "rb": rb, "rb_inv": rb.inverted(), "rp": rp, "p_rec": p_rec, "p_idx": p_idx,
+            })
         # reset pose
         for pb in rig.pose.bones:
+            pb.location = (0.0, 0.0, 0.0)
+            pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+            pb.scale = (1.0, 1.0, 1.0)
             pb.matrix_basis = Matrix.Identity(4)
         aname = "ANIM_%s" % a["label"]
         base = aname
@@ -936,26 +1090,50 @@ def build_actions(rig, plan, workspace):
         act = bpy.data.actions.new(aname)
         act.use_fake_user = True
         rig.animation_data.action = act
-        for bi in active:
-            bn = bones[bi]
-            pb = rig.pose.bones[bn]
-            rnode = rest_nodes.get(bn)
-            rlocal = rest_locals.get(bn)
-            if rnode is None or rlocal is None:
-                continue
-            is_abs = bn in abs_bones
-            for fi in range(frames):
-                off = (fi * nb + bi) * 32
-                k = keys[off:off + 32]
-                if len(k) < 32:
-                    break
-                pos = struct.unpack("<3f", k[:12])
-                quat = struct.unpack("<4f", k[12:28])
-                bn_perm, bn_signs = rot_perm, rot_signs
-                sf = side_fixes.get(side_of_bone.get(bn, "")) if side_of_bone.get(bn) else None
-                if isinstance(sf, dict) and sorted(sf.get("perm") or []) == [0, 1, 2] and len(sf.get("signs") or []) == 3:
-                    bn_perm, bn_signs = list(sf["perm"]), list(sf["signs"])
-                pb.matrix_basis = psa_key_to_basis(rlocal, rnode, pos, quat, is_abs, bn_perm, bn_signs)
+        prev_q = {}
+        for fi in range(frames):
+            # desired local transform for the bones this animation drives
+            want = {}
+            for info in infos:
+                if fi < len(info["mats"]):
+                    want[info["bn"]] = (info["rec"], info["mats"][fi])
+            # propagate glTF world pose per skeleton (bones without a track keep their rest local)
+            Wp = {}
+            for rec in sources:
+                wmap = {}
+                for idx in rec["order"]:
+                    nm = rec["names"][idx]
+                    L = rec["local"][idx]
+                    w = want.get(nm)
+                    if w is not None and w[0] is rec:
+                        L = w[1]
+                    p = rec["par"][idx]
+                    wmap[idx] = (wmap.get(p, ident) if p is not None else ident) @ L
+                Wp[id(rec)] = wmap
+            E_cache = {}
+
+            def deform_of(rec, idx):
+                key = (id(rec), idx)
+                e = E_cache.get(key)
+                if e is None:
+                    # skinning-space deformation D = C * W' * W_rest^-1 * C^-1
+                    e = C @ Wp[id(rec)][idx] @ rec["world"][idx].inverted() @ Cinv
+                    E_cache[key] = e
+                return e
+
+            for info in infos:
+                eb = deform_of(info["rec"], info["idx"])
+                ep = deform_of(info["p_rec"], info["p_idx"]) if info["p_rec"] is not None else ident
+                # pose matrix target = D_b * R_b ; Blender: P_b = P_p * R_p^-1 * R_b * basis
+                basis = info["rb_inv"] @ ep.inverted() @ eb @ info["rb"]
+                loc, q, _sca = basis.decompose()
+                pq = prev_q.get(info["bn"])
+                if pq is not None and q.dot(pq) < 0.0:
+                    q.negate()
+                prev_q[info["bn"]] = q.copy()
+                pb = info["pb"]
+                pb.location = loc
+                pb.rotation_quaternion = q
                 pb.keyframe_insert(data_path="location", frame=fi, group=pb.name)
                 pb.keyframe_insert(data_path="rotation_quaternion", frame=fi, group=pb.name)
         for fc in iter_fcurves(act):
@@ -1061,7 +1239,14 @@ def build(plan, blend_path):
     rig = None
     bone_names = []
     if plan.get("rootGltf"):
-        rig, bone_names = build_armature(workspace / plan["rootGltf"])
+        extra_skins = []
+        _seen_skip = {plan["rootGltf"]}
+        for p_ in (plan.get("parts") or []):
+            rid_ = p_.get("id")
+            if rid_ and rid_ not in _seen_skip:
+                _seen_skip.add(rid_)
+                extra_skins.append(workspace / rid_)
+        rig, bone_names = build_armature(workspace / plan["rootGltf"], extra_skins)
     col_body = ensure_collection("01_外观套件")
     col_wheels = ensure_collection("02_轮组")
     col_rig = ensure_collection("04_骨架与动画")
@@ -1232,12 +1417,7 @@ def build(plan, blend_path):
     # below / float above z = 0.  Parts and wheels are parented to the rig (rigidly or via
     # bones), so transforming the rig object moves everything together; cars without an
     # armature are transformed object by object instead.
-    car_pose = plan.get("carPose") or {}
-    qv = car_pose.get("quat") or [0.0, 0.0, 0.0, 1.0]
-    tv = car_pose.get("translation") or [0.0, 0.0, 0.0]
-    q_g = Quaternion((float(qv[3]), float(qv[0]), float(qv[1]), float(qv[2])))   # (w, x, y, z)
-    M_g = Matrix.Translation((float(tv[0]), float(tv[1]), float(tv[2]))) @ q_g.to_matrix().to_4x4()
-    M_bl = C_GLTF2BL @ M_g @ C_GLTF2BL.inverted()
+    M_bl = plan_pose_matrix(plan)
     identity4 = Matrix.Identity(4)
     pose_diff = max(abs(M_bl[i][j] - identity4[i][j]) for i in range(4) for j in range(4))
     if pose_diff > 1e-7:
@@ -1387,6 +1567,7 @@ def add_fixture_reference_empties(plan):
     fx = (plan or {}).get("fixtures") or {}
     if not isinstance(fx, dict):
         return
+    M_pose = plan_pose_matrix(plan)
     groups = [
         ("head", "头灯位置"),
         ("tail", "尾灯位置"),
@@ -1412,7 +1593,7 @@ def add_fixture_reference_empties(plan):
             emp.empty_display_size = 0.12
             try:
                 gm = Matrix([[float(mtx[c * 4 + r]) for c in range(4)] for r in range(4)])
-                mb = C_GLTF2BL @ gm @ C_GLTF2BL.inverted()
+                mb = M_pose @ C_GLTF2BL @ gm @ C_GLTF2BL.inverted()
                 loc, rot, sca = mb.decompose()
                 emp.location = loc
                 emp.rotation_mode = "QUATERNION"
@@ -1628,6 +1809,7 @@ def apply_scene_from_plan(scene, plan, center, radius, mn):
         if epth and os.path.isfile(epth):
             custom_env = epth
     fx = plan.get("fixtures") or {}
+    M_pose = plan_pose_matrix(plan)   # car resting pose: anchors must ride with the car
     col_stage = ensure_collection("05_场景与灯光")
 
     # ---- world: subtle ambient, gradient backdrop sphere provides the visible shell ----
@@ -1797,7 +1979,7 @@ def apply_scene_from_plan(scene, plan, center, radius, mn):
             nm = e.get("name") or ""
             if filter_re and not re.search(filter_re, nm):
                 continue
-            p = gltf_point_to_bl([e["matrix"][12], e["matrix"][13], e["matrix"][14]])
+            p = M_pose @ gltf_point_to_bl([e["matrix"][12], e["matrix"][13], e["matrix"][14]])
             col = hex_to_linear(hexcol or "#ffffff")
             ld = bpy.data.lights.new("%s_%d" % (name, j + 1), ltype)
             ld.energy = energy; ld.color = (col[0], col[1], col[2])
@@ -1814,8 +1996,8 @@ def apply_scene_from_plan(scene, plan, center, radius, mn):
                     lo["garage_beam_angle_deg"] = round(_beam_angle, 1)
                 except Exception: pass
             if ltype == "SPOT":
-                # headlights point along glTF +X (car forward) -> Blender -Y
-                dirv = Vector((0.0, -1.0, -0.08))
+                # headlights point along glTF +X (car forward) -> Blender -Y, following car pitch
+                dirv = M_pose.to_3x3() @ Vector((0.0, -1.0, -0.08))
                 lo.rotation_euler = dirv.to_track_quat("-Z", "Y").to_euler()
             col_stage.objects.link(lo)
     if ls.get("head"):
@@ -1890,7 +2072,7 @@ def apply_scene_from_plan(scene, plan, center, radius, mn):
             ld.energy = (9.0 if zk in ("front", "rear") else 12.0) * bright
             lo = bpy.data.objects.new("底盘灯_%s" % zlbl, ld)
             # physical strip light at the underbody mount, shining DOWN onto the floor
-            lo.location = gltf_point_to_bl([wpos.x, max(0.04, wpos.y + 0.035), wpos.z])
+            lo.location = M_pose @ gltf_point_to_bl([wpos.x, max(0.04, wpos.y + 0.035), wpos.z])
             # AREA light emits along local -Z: keep default orientation so the strip shines DOWN onto the ground
             lo.rotation_euler = (0.0, 0.0, 0.0)
             try:

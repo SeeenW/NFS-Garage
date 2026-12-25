@@ -2470,6 +2470,11 @@ def build_manifest(car, workspace=None):
     lic_tex_dir = workspace / "Common" / "License" / "Textures"
     if lic_tex_dir.is_dir():
         found = []
+        # companion _N (normal) / _ARM files live next to the _D diffuse artwork
+        by_stem = {}
+        for f in lic_tex_dir.iterdir():
+            if f.is_file():
+                by_stem.setdefault(f.stem.lower(), f)
         for f in sorted(lic_tex_dir.iterdir()):
             if not f.is_file():
                 continue
@@ -2482,8 +2487,26 @@ def build_manifest(car, workspace=None):
                 num = re.search(r"(\d{4})$", tid)
                 lbl = "个性贴图 %s" % num.group(1) if num else tid
             rel = ws_rel(f, workspace)
-            found.append({"id": tid, "label": lbl, "name": f.stem, "file": rel,
-                          "url": _tex_ref(workspace, rel)})
+            entry = {"id": tid, "label": lbl, "name": f.stem, "file": rel,
+                     "url": _tex_ref(workspace, rel)}
+            # Normal map: exact own _N first; series variants without their own normal
+            # (CN_G / EU_Y) reuse the base plate normal (CN / EU) they were derived from.
+            nf = by_stem.get((tid + "_N").lower())
+            if nf is None:
+                # CN_G_License / EU_Y_License borrow the CN / EU normal they were derived from
+                _base = re.sub(r"_(G|Y)_License$", "_License", tid)
+                if _base != tid:
+                    nf = by_stem.get((_base + "_N").lower())
+            af = by_stem.get((tid + "_ARM").lower())
+            if nf is not None:
+                nrel = ws_rel(nf, workspace)
+                entry["normal"] = nrel
+                entry["normalUrl"] = _tex_ref(workspace, nrel)
+            if af is not None:
+                arel = ws_rel(af, workspace)
+                entry["arm"] = arel
+                entry["armUrl"] = _tex_ref(workspace, arel)
+            found.append(entry)
         def _pt_key(t):
             oid = t["id"]
             return (PLATE_TEXTURE_ORDER.index(oid) if oid in PLATE_TEXTURE_ORDER else len(PLATE_TEXTURE_ORDER), oid)
