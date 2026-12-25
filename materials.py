@@ -370,7 +370,13 @@ class TextureIndex:
                 if not allow_aux_decal:
                     hits = [h for h in hits if not _is_aux_decal_mask(h)]
                 if hits:
-                    return sorted(hits, key=lambda r: self._score(r, hints))[0]
+                    best = sorted(hits, key=lambda r: self._score(r, hints))[0]
+                    # Never borrow a texture from another car folder: some materials carry stale
+                    # references (e.g. SU7 MAT_Lights points at Nissan 370Z TEX_Light_N) and pulling
+                    # those in gives lamps a normal map that does not belong to this car.
+                    if self._score(best, hints) >= 0:
+                        continue
+                    return best
         return None
 
     def find_glass_decal_mask(self, hints=None):

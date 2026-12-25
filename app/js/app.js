@@ -14,6 +14,37 @@ const fmtInt = (n) => Number(n || 0).toLocaleString('en-US');
 const fmt1 = (n) => (Math.round(Number(n) * 10) / 10).toFixed(1);
 const encPath = (rel) => '/files/' + String(rel).split('/').map(encodeURIComponent).join('/');
 
+// Smooth soft shadows: swap three.js' fixed 17-tap PCF pattern (which shows blocky / dotted
+// penumbrae at large radii) for a per-pixel rotated 16-tap Vogel disk. Same cost, far smoother
+// gradients, and no block patterns when the shadow radius grows. Only runs once per page.
+let _softShadowInstalled = false;
+function installSoftShadowChunk() {
+  if (_softShadowInstalled) return;
+  _softShadowInstalled = true;
+  const token = '#if defined( SHADOWMAP_TYPE_PCF )';
+  const next = '#elif defined( SHADOWMAP_TYPE_PCF_SOFT )';
+  const src = THREE.ShaderChunk.shadowmap_pars_fragment;
+  const a = src.indexOf(token), b = src.indexOf(next);
+  if (a < 0 || b < 0 || b <= a) return;
+  const block = [
+    token,
+    '\t\t\tvec2 texelSize = vec2( 1.0 ) / shadowMapSize;',
+    '\t\t\tfloat pcfRadius = max( 1.0, shadowRadius );',
+    '\t\t\tfloat pcfRot = 6.2831853 * fract( 52.9829189 * fract( dot( gl_FragCoord.xy, vec2( 0.06711056, 0.00583715 ) ) ) );',
+    '\t\t\tfloat pcfSum = 0.0;',
+    '\t\t\tfor ( int i = 0; i < 16; i ++ ) {',
+    '\t\t\t\tfloat fi = float( i );',
+    '\t\t\t\tfloat ang = fi * 2.39996323 + pcfRot;',
+    '\t\t\t\tfloat rr = sqrt( ( fi + 0.5 ) / 16.0 );',
+    '\t\t\t\tvec2 off = vec2( cos( ang ), sin( ang ) ) * rr * pcfRadius * texelSize;',
+    '\t\t\t\tpcfSum += texture2DCompare( shadowMap, shadowCoord.xy + off, shadowCoord.z );',
+    '\t\t\t}',
+    '\t\t\tshadow = pcfSum * 0.0625;',
+    '',
+  ].join('\n');
+  THREE.ShaderChunk.shadowmap_pars_fragment = src.slice(0, a) + block + src.slice(b);
+}
+
 async function api(url, opts = {}) {
   const { timeout, ...rest } = opts || {};
   const ctl = new AbortController();
@@ -89,12 +120,13 @@ const LIGHT_NAMES_DOOR = { L: '左侧车门', R: '右侧车门' };
 function defaultScene() {
   return {
     env: 'dark', envFile: '', envPath: '', envIntensity: 1.0,
-    shadows: true, shadowSoft: 1, ao: true, taa: true, fogDensity: 0.2, renderScale: 1, studioOn: true, animStopEnd: true,
+    sceneV: 2,
+    shadows: true, shadowSoft: 1.2, ao: true, taa: true, fogDensity: 0.2, renderScale: 1, studioOn: true, animStopEnd: true,
     lights: { head: false, tail: false, reverse: false, interior: false, underglow: false },
     studio: [
-      { enabled: true, type: 'directional', color: '#fff3e2', intensity: 2.5, pos: [4.5, 8.5, 5.5], target: [0, 0.5, 0], size: 2.2, angle: 40, shadow: true },
-      { enabled: true, type: 'directional', color: '#9fd8ff', intensity: 1.6, pos: [-6, 4.5, -5], target: [0, 0.5, 0], size: 2.2, angle: 40, shadow: false },
-      { enabled: true, type: 'directional', color: '#ffb27a', intensity: 0.9, pos: [4, 2.5, -6], target: [0, 0.5, 0], size: 2.2, angle: 40, shadow: false },
+      { enabled: true, type: 'directional', color: '#fff4e6', intensity: 3.4, pos: [4.5, 8.5, 5.5], target: [0, 0.45, 0], size: 2.2, angle: 40, shadow: true },
+      { enabled: true, type: 'directional', color: '#a9d4ff', intensity: 0.5, pos: [-6, 4.5, -5], target: [0, 0.45, 0], size: 2.2, angle: 40, shadow: false },
+      { enabled: true, type: 'directional', color: '#ffc08a', intensity: 0.8, pos: [4, 2.5, -6], target: [0, 0.45, 0], size: 2.2, angle: 40, shadow: false },
     ],
     photo: null,
   };
@@ -117,7 +149,14 @@ function normSceneState(src) {
   out.renderScale = Math.max(0.5, Math.min(2, Number(s.renderScale) || 1));
   const l = (s.lights && typeof s.lights === 'object') ? s.lights : {};
   out.lights = { head: !!l.head, tail: !!l.tail, reverse: !!l.reverse, interior: !!l.interior, underglow: !!l.underglow };
-  const arr = Array.isArray(s.studio) ? s.studio : [];
+  let arr = Array.isArray(s.studio) ? s.studio : [];
+  // v2 lighting preset: migrate untouched old flat studio setup (2.5 / 1.6 / 0.9) to the new key/fill/rim balance
+  const legacyStudio = !s.sceneV && arr.length >= 3
+    && Math.abs(Number(arr[0] && arr[0].intensity) - 2.5) < 1e-6
+    && Math.abs(Number(arr[1] && arr[1].intensity) - 1.6) < 1e-6
+    && Math.abs(Number(arr[2] && arr[2].intensity) - 0.9) < 1e-6;
+  if (legacyStudio) { arr = d.studio; out.shadowSoft = d.shadowSoft; }
+  out.sceneV = 2;
   out.studio = [0, 1, 2].map((i) => {
     const st = (arr[i] && typeof arr[i] === 'object') ? arr[i] : d.studio[i];
     const def = d.studio[i];
@@ -580,8 +619,12 @@ class Viewer {
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.06;
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.VSMShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.shadowMap.autoUpdate = true;
+    installSoftShadowChunk();
+    // on-demand rendering bookkeeping (idle frames are skipped to save GPU)
+    this._idleRev = 0; this._lastSig = ''; this._lastRenderedAt = 0; this._stillFrames = 0;
+    this._maskSigVal = ''; this._maskReady = false; this._bloomValid = false;
 
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(34, 1, 0.05, 160);
@@ -596,18 +639,16 @@ class Viewer {
     this.controls.autoRotateSpeed = 0.85;
     this.controls.update();
 
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.roomEnv = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.roomEnv = this._buildStudioEnvironment();
     this.scene.environment = this.roomEnv;
     this.scene.environmentIntensity = 1.08;
-    pmrem.dispose();
 
     this._buildStage();
     this._buildLights();
 
     // ---- render pipeline: sceneRT -> composite (AO / DOF / glass / TAA) -> blit ----
     this.sceneState = null;
-    this.aoEnabled = true; this.taaEnabled = true; this.aoStrength = 1.2;
+    this.aoEnabled = true; this.taaEnabled = true; this.aoStrength = 2.4;
     this.rt = null; this.glassRT = null; this.compRT = [null, null]; this.compIdx = 0;
     this._histValid = false; this._taaFrame = 0;
     this._prevCamPos = new THREE.Vector3(1e9, 1e9, 1e9); this._prevCamQuat = new THREE.Quaternion();
@@ -620,7 +661,8 @@ class Viewer {
         uBeam: { value: 0 }, uBloom: { value: 0 },
         uTexel: { value: new THREE.Vector2(1 / 800, 1 / 500) }, uSize: { value: new THREE.Vector2(800, 500) },
         uNear: { value: 0.05 }, uFar: { value: 160 },
-        uAO: { value: 1 }, uAOStrength: { value: 1.2 }, uGlass: { value: 1 },
+        uAO: { value: 1 }, uAOStrength: { value: 2.4 }, uGlass: { value: 1 },
+        uTanHalf: { value: 0.3 }, uAspect: { value: 1.6 }, uAORadius: { value: 0.14 }, uAOBias: { value: 0.08 },
         uTAA: { value: 1 }, uBlend: { value: 1 }, uHistoryOk: { value: 0 },
         uAperture: { value: 0 }, uFocus: { value: 6 },
       },
@@ -630,9 +672,10 @@ class Viewer {
         'uniform float uBeam; uniform float uBloom;',
         'uniform vec2 uTexel; uniform vec2 uSize; uniform float uNear; uniform float uFar;',
         'uniform float uAO; uniform float uAOStrength; uniform float uGlass; uniform float uTAA; uniform float uBlend; uniform float uHistoryOk;',
-        'uniform float uAperture; uniform float uFocus;',
+        'uniform float uAperture; uniform float uFocus; uniform float uTanHalf; uniform float uAspect; uniform float uAORadius; uniform float uAOBias;',
         'varying vec2 vUv;',
         'float lin(float d){ float z = d * 2.0 - 1.0; return (2.0 * uNear * uFar) / (uFar + uNear - z * (uFar - uNear)); }',
+        'vec3 vpos(vec2 uv, float d){ vec2 n = uv * 2.0 - 1.0; return vec3(n.x * uAspect * uTanHalf * d, n.y * uTanHalf * d, -d); }',
         'vec3 linCol(vec3 c){ return c; }',
         'void main(){',
         '  vec2 uv = vUv;',
@@ -660,29 +703,57 @@ class Viewer {
         '      col = acc / wsum;',
         '    }',
         '  }',
-        '  // ---- improved SSAO: distance-aware radius, lighter in direct light, suppressed behind glass ----',
+        '  // ---- HBAO: horizon-based AO in view space (normal-aware; stable at grazing angles) ----',
         '  if (uAO > 0.5) {',
-        '    float occ = 0.0;',
-        '    float focal = uSize.y * 0.9;',
-        '    float radPx = clamp(0.085 * focal / max(c, 0.45), 2.0, uSize.y * 0.055);',
-        '    float rot = fract(sin(dot(uv * uSize, vec2(12.9898, 78.233))) * 43758.5453) * 6.2831853;',
-        '    for (int i = 0; i < 16; i++) {',
-        '      float fi = float(i);',
-        '      float ang = fi * 2.3999632 + rot;',
-        '      float rr = sqrt((fi + 0.5) / 16.0);',
-        '      vec2 off = vec2(cos(ang), sin(ang)) * rr * radPx * uTexel;',
-        '      float sd = lin(texture2D(tDepth, uv + off).x);',
-        '      float diff = c - sd;',
-        '      if (diff > 0.0) {',
-        '        occ += smoothstep(0.014, 0.10, diff) * (1.0 - smoothstep(0.35, 1.25, diff));',
+        '    float farFade = 1.0 - smoothstep(9.0, 22.0, c);',
+        '    float glassK = 1.0 - glass * 0.95;',
+        '    vec3 P0 = vpos(uv, c);',
+        '    vec2 ex = vec2(uTexel.x, 0.0), ey = vec2(0.0, uTexel.y);',
+        '    float dR = lin(texture2D(tDepth, uv + ex).x);',
+        '    float dL = lin(texture2D(tDepth, uv - ex).x);',
+        '    float dU = lin(texture2D(tDepth, uv + ey).x);',
+        '    float dD = lin(texture2D(tDepth, uv - ey).x);',
+        '    // edge-safe neighbour pick keeps silhouettes from corrupting the reconstructed normal',
+        '    vec3 dx = (abs(dR - c) < abs(c - dL)) ? (vpos(uv + ex, dR) - P0) : (P0 - vpos(uv - ex, dL));',
+        '    vec3 dy = (abs(dU - c) < abs(c - dD)) ? (vpos(uv + ey, dU) - P0) : (P0 - vpos(uv - ey, dD));',
+        '    vec3 N = normalize(cross(dx, dy));',
+        '    if (dot(N, -P0) < 0.0) N = -N;',
+        '    float rot = 0.0;',
+        '    float focalPx = uSize.y * 0.5 / max(uTanHalf, 0.05);',
+        '    float rPx = clamp(uAORadius * focalPx / max(c, 0.25), 2.0, uSize.y * 0.11);',
+        '    float occT = 0.0;',
+        '    for (int di = 0; di < 5; di++) {',
+        '      float ang = rot + float(di) * 0.62831853;',
+        '      vec2 dir = vec2(cos(ang), sin(ang));',
+        '      float dirOcc = 0.0;',
+        '      for (int sd = 0; sd < 2; sd++) {',
+        '        float side = sd == 0 ? 1.0 : -1.0;',
+        '        for (int st = 0; st < 3; st++) {',
+        '          float frac = st == 0 ? 0.32 : (st == 1 ? 0.64 : 1.0);',
+        '          vec2 suv = clamp(uv + dir * (side * frac * rPx) * uTexel, uTexel, 1.0 - uTexel);',
+        '          float sd2 = lin(texture2D(tDepth, suv).x);',
+        '          vec3 V = vpos(suv, sd2) - P0;',
+        '          float len = length(V);',
+        '          float hxy = length(V.xy);',
+        '          if (len > 0.0001 && len < uAORadius && hxy > 0.0002) {',
+        '            // per-sample horizontal azimuth: exact tangent-plane comparison even at screen edges',
+        '            vec3 Th = vec3(V.x, V.y, 0.0) / hxy;',
+        '            float sinA = V.z / len;',
+        '            float nT = dot(N, Th);',
+        '            float sinT = clamp(-N.z * nT / sqrt(max(1.0 - nT * nT, 0.02)), -1.0, 1.0);',
+        '            float fall = 1.0 - len / uAORadius;',
+        '            float oc = max(sinA - sinT - uAOBias, 0.0) * fall * fall;',
+        '            if (oc > dirOcc) dirOcc = oc;',
+        '          }',
+        '        }',
         '      }',
+        '      occT += dirOcc;',
         '    }',
-        '    occ /= 16.0;',
-        '    float farFade = 1.0 - smoothstep(11.0, 26.0, c);',
-        '    float ao = clamp(1.0 - occ * uAOStrength * farFade * (1.0 - glass * 0.94), 0.56, 1.0);',
+        '    occT /= 5.0;',
+        '    float ao = clamp(1.0 - occT * uAOStrength * farFade * glassK, 0.30, 1.0);',
         '    float lum = max(col.r, max(col.g, col.b));',
-        '    float lit = smoothstep(0.16, 0.72, lum);',
-        '    ao = mix(ao, 1.0, lit * 0.66);',
+        '    float lit = smoothstep(0.35, 0.98, lum);',
+        '    ao = mix(ao, 1.0, lit * 0.18);',
         '    col *= ao;',
         '  }',
         '  // ---- glass absorption: interior seen through tinted glass is slightly darker ----',
@@ -695,12 +766,13 @@ class Viewer {
         '  if (uTAA > 0.5 && uHistoryOk > 0.5) {',
         '    vec3 hist = texture2D(tHistory, uv).rgb;',
         '    vec3 mn = col, mx = col;',
-        '    for (int yy = -1; yy <= 1; yy++) {',
-        '      for (int xx = -1; xx <= 1; xx++) {',
-        '        vec3 s = texture2D(tDiffuse, uv + vec2(float(xx), float(yy)) * uTexel).rgb;',
-        '        mn = min(mn, s); mx = max(mx, s);',
-        '      }',
-        '    }',
+        '    // 5-tap neighbourhood clamp (cheaper than 3x3, same ghost rejection)',
+        '    vec3 sa = texture2D(tDiffuse, uv + vec2(uTexel.x, 0.0)).rgb;',
+        '    vec3 sb = texture2D(tDiffuse, uv - vec2(uTexel.x, 0.0)).rgb;',
+        '    vec3 sc = texture2D(tDiffuse, uv + vec2(0.0, uTexel.y)).rgb;',
+        '    vec3 sd = texture2D(tDiffuse, uv - vec2(0.0, uTexel.y)).rgb;',
+        '    mn = min(mn, min(min(sa, sb), min(sc, sd)));',
+        '    mx = max(mx, max(max(sa, sb), max(sc, sd)));',
         '    hist = clamp(hist, mn, mx);',
         '    finalCol = mix(hist, col, uBlend);',
         '  }',
@@ -710,6 +782,10 @@ class Viewer {
         '    vec3 bc = texture2D(tBeam, uv).rgb * 0.4 + texture2D(tBeam, uv + vec2(bt.x, bt.y)).rgb * 0.15 + texture2D(tBeam, uv + vec2(-bt.x, bt.y)).rgb * 0.15 + texture2D(tBeam, uv + vec2(bt.x, -bt.y)).rgb * 0.15 + texture2D(tBeam, uv + vec2(-bt.x, -bt.y)).rgb * 0.15;',
         '    finalCol += bc * uBeam;',
         '  }',
+        '  // triangular dither: hides 8-bit banding in dark shadow gradients',
+        '  float dn1 = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);',
+        '  float dn2 = fract(sin(dot(gl_FragCoord.xy + vec2(37.7, 17.3), vec2(39.346, 11.135))) * 43758.5453);',
+        '  finalCol += vec3((dn1 + dn2 - 1.0) * 0.38 / 255.0);',
         '  gl_FragColor = vec4(finalCol, 1.0);',
         '}',
       ].join('\n'),
@@ -753,8 +829,8 @@ class Viewer {
     this.postQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.compMat);
     this.postQuad.frustumCulled = false;
     this.postScene.add(this.postQuad);
-    this._glassMaskWhite = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 1, depthWrite: false, side: THREE.DoubleSide, toneMapped: false });
-    this._glassMaskBlack = new THREE.MeshBasicMaterial({ color: 0x000000, transparent: false, depthWrite: true, side: THREE.DoubleSide, toneMapped: false });
+    this._glassMaskWhite = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 1, depthWrite: false, side: THREE.DoubleSide, toneMapped: false, fog: false });
+    this._glassMaskBlack = new THREE.MeshBasicMaterial({ color: 0x000000, transparent: false, depthWrite: true, side: THREE.DoubleSide, toneMapped: false, fog: false });
 
     this.paintMats = new Map();
     this.alphaTileCfg = {};
@@ -813,6 +889,76 @@ class Viewer {
     canvas.addEventListener('wheel', (e) => e.preventDefault(), { passive: false });
   }
 
+  _buildStudioEnvironment() {
+    // Studio HDR environment built in-scene: dark shell + soft-edged emissive softboxes.
+    // Gives car paint distinct key/rim highlight streaks and deep shadow side reflections,
+    // unlike the uniformly bright stock RoomEnvironment which flattened everything.
+    const env = new THREE.Scene();
+    const shellMat = new THREE.ShaderMaterial({
+      uniforms: { uTop: { value: new THREE.Color(0x394656) }, uBottom: { value: new THREE.Color(0x0a0c10) } },
+      vertexShader: 'varying vec3 vDir; void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+      fragmentShader: [
+        'uniform vec3 uTop; uniform vec3 uBottom; varying vec3 vDir;',
+        'void main(){',
+        '  float t = smoothstep(-0.45, 0.9, vDir.y);',
+        '  vec3 c = mix(uBottom, uTop, t);',
+        '  gl_FragColor = vec4(c, 1.0);',
+        '}',
+      ].join('\n'),
+      side: THREE.BackSide, depthWrite: false, toneMapped: false,
+    });
+    env.add(new THREE.Mesh(new THREE.SphereGeometry(30, 24, 16), shellMat));
+    // soft-edged white panel texture for softboxes (luminance falloff to the edges)
+    const W = 96, H = 48, cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+    const ctx = cv.getContext('2d'); const img = ctx.createImageData(W, H);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const nx = ((x + 0.5) / W) * 2 - 1, ny = ((y + 0.5) / H) * 2 - 1;
+        const fx = Math.max(0, 1 - Math.pow(Math.abs(nx), 6));
+        const fy = Math.max(0, 1 - Math.pow(Math.abs(ny), 6));
+        const v = Math.round(255 * Math.pow(fx * fy, 0.75));
+        const i = (y * W + x) * 4;
+        img.data[i] = img.data[i + 1] = img.data[i + 2] = v; img.data[i + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    const softTex = new THREE.CanvasTexture(cv);
+    softTex.colorSpace = THREE.NoColorSpace;
+    const addBox = (w, h, intensity, hex, pos, rot) => {
+      const mat = new THREE.MeshBasicMaterial({
+        map: softTex, color: new THREE.Color(hex).multiplyScalar(intensity),
+        side: THREE.DoubleSide, toneMapped: false, depthWrite: false,
+      });
+      const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
+      m.position.set(pos[0], pos[1], pos[2]);
+      if (rot) m.rotation.set(rot[0], rot[1], rot[2]);
+      env.add(m);
+    };
+    // overhead key softbox (long roof / hood highlight)
+    addBox(7.4, 2.2, 6.2, '#fff5e8', [0.6, 7.2, 0.4], [Math.PI / 2, 0, 0.12]);
+    // left cool vertical strip (long side reflection + cool fill)
+    addBox(2.2, 5.2, 4.4, '#cfe2ff', [-7.2, 3.0, 1.4], [0, Math.PI / 2, 0]);
+    // rear-right warm kicker strip
+    addBox(2.0, 4.4, 4.8, '#ffe2c4', [5.4, 3.2, -5.6], [0, -Math.PI * 0.72, 0]);
+    // low front fill so bumpers do not go pitch black
+    addBox(5.0, 1.3, 1.7, '#dbe8ff', [1.2, 1.1, 7.2], [-0.28, -0.12, 0]);
+    // front-right side fill panel envelope (soft wraparound fill)
+    addBox(3.6, 2.2, 1.6, '#e6edf5', [7.0, 1.6, 2.6], [0, -Math.PI * 0.38, 0]);
+    // small front-top accent strip for hood highlight separation
+    addBox(3.2, 0.55, 2.6, '#ffffff', [-1.2, 5.6, 4.4], [Math.PI * 0.32, 0.15, 0]);
+    // faint floor bounce
+    addBox(12, 12, 0.42, '#aab8cc', [0, -0.6, 0], [-Math.PI / 2, 0, 0]);
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    const tex = pmrem.fromScene(env, 0.045).texture;
+    pmrem.dispose();
+    env.traverse((o) => {
+      if (o.geometry) o.geometry.dispose();
+      if (o.material && o.material !== shellMat) o.material.dispose();
+    });
+    shellMat.dispose(); softTex.dispose();
+    return tex;
+  }
+
   _buildStage() {
     this.hemi = new THREE.HemisphereLight(0xd6e4ff, 0x2a1c12, 0.55);
     this.scene.add(this.hemi);
@@ -851,14 +997,15 @@ class Viewer {
     this.ground.receiveShadow = true;
     this.scene.add(this.ground);
 
-    this.podiumMat = new THREE.MeshStandardMaterial({ color: 0x151920, roughness: 0.34, metalness: 0.55 });
+    // stage floor: dielectric/matte-ish so the studio environment does not mirror as a bright halo around the car
+    this.podiumMat = new THREE.MeshStandardMaterial({ color: 0x151920, roughness: 0.58, metalness: 0.06 });
     const podium = new THREE.Mesh(new THREE.CylinderGeometry(3.5, 3.62, 0.1, 96), this.podiumMat);
     podium.position.y = -0.05;
     podium.receiveShadow = true;
     podium.castShadow = false;
     this.scene.add(podium);
 
-    this.plateMat = new THREE.MeshStandardMaterial({ color: 0x1a1e26, roughness: 0.42, metalness: 0.45 });
+    this.plateMat = new THREE.MeshStandardMaterial({ color: 0x1a1e26, roughness: 0.64, metalness: 0.04 });
     const topPlate = new THREE.Mesh(new THREE.CircleGeometry(3.48, 96), this.plateMat);
     topPlate.rotation.x = -Math.PI / 2;
     topPlate.position.y = 0.002;
@@ -926,14 +1073,32 @@ class Viewer {
       new THREE.PlaneGeometry(1, 1),
       new THREE.MeshBasicMaterial({
         map: this._contactShadowTexture(), color: 0xffffff, transparent: true, opacity: 0.92,
-        depthWrite: false, toneMapped: false,
+        depthWrite: false, toneMapped: false, fog: false,
       })
     );
     this.contactShadow.rotation.x = -Math.PI / 2;
-    this.contactShadow.position.set(0, 0.015, 0);
+    this.contactShadow.position.set(0, 0.018, 0);
     this.contactShadow.renderOrder = 1;
     this.contactShadow.visible = false;
     this.scene.add(this.contactShadow);
+
+    // per-tyre contact shadows (dense patch where rubber meets the podium)
+    this.tireShadowGroup = new THREE.Group();
+    this.tireShadowGroup.name = 'tireContactShadows';
+    this.tireShadowGroup.visible = false;
+    const tireMat = new THREE.MeshBasicMaterial({
+      map: this._tireShadowTexture(), color: 0xffffff, transparent: true, opacity: 0.95,
+      depthWrite: false, toneMapped: false, fog: false,
+    });
+    for (let i = 0; i < 4; i++) {
+      const tm = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), tireMat);
+      tm.rotation.x = -Math.PI / 2;
+      tm.position.set(0, 0.02, 0);
+      tm.renderOrder = 2;
+      tm.visible = false;
+      this.tireShadowGroup.add(tm);
+    }
+    this.scene.add(this.tireShadowGroup);
 
     const ringMat = new THREE.MeshBasicMaterial({ color: 0xff5b1f, transparent: true, opacity: 0.85, toneMapped: false });
     const ring = new THREE.Mesh(new THREE.RingGeometry(3.26, 3.3, 128), ringMat);
@@ -966,23 +1131,24 @@ class Viewer {
 
   ENV_SHELLS() {
     return {
-      dark: { top: '#0b0f16', bottom: '#1a2230', ground: 0x0b0d11, groundR: 0.62, groundM: 0.3, podium: 0x151920, plate: 0x1a1e26, hemiSky: 0xd6e4ff, hemiGround: 0x2a1c12, hemiInt: 0.55, envInt: 1.08, fog: '#1a2633' },
-      dawn: { top: '#1b2740', bottom: '#d98e63', ground: 0x1a1412, groundR: 0.55, groundM: 0.25, podium: 0x211b1a, plate: 0x2a2220, hemiSky: 0xffd6b0, hemiGround: 0x2a1a12, hemiInt: 0.55, envInt: 0.95, fog: '#8a6a63' },
-      day: { top: '#5f83ab', bottom: '#e6eef5', ground: 0x9aa3ad, groundR: 0.7, groundM: 0.15, podium: 0xb5bec8, plate: 0xc5ccd4, hemiSky: 0xffffff, hemiGround: 0x8a8f96, hemiInt: 0.9, envInt: 1.25, fog: '#cfd9e3' },
-      dusk: { top: '#2a1a35', bottom: '#d86a4a', ground: 0x1c1418, groundR: 0.55, groundM: 0.25, podium: 0x2a1e22, plate: 0x32252a, hemiSky: 0xffb27a, hemiGround: 0x1d1216, hemiInt: 0.58, envInt: 0.95, fog: '#6b4a55' },
-      midnight: { top: '#04060c', bottom: '#131c32', ground: 0x05070a, groundR: 0.4, groundM: 0.35, podium: 0x0d1119, plate: 0x121722, hemiSky: 0x6b7cff, hemiGround: 0x05060a, hemiInt: 0.35, envInt: 0.55, fog: '#0c1526' },
+      dark: { top: '#0b0f16', bottom: '#1a2230', ground: 0x1c212b, groundR: 0.68, groundM: 0.08, podium: 0x252b36, plate: 0x2d3340, hemiSky: 0xd6e4ff, hemiGround: 0x1c130d, hemiInt: 0.42, envInt: 1.52, exposure: 1.06, fog: '#1a2633' },
+      dawn: { top: '#1b2740', bottom: '#d98e63', ground: 0x1a1412, groundR: 0.55, groundM: 0.25, podium: 0x211b1a, plate: 0x2a2220, hemiSky: 0xffd6b0, hemiGround: 0x2a1a12, hemiInt: 0.4, envInt: 1.15, exposure: 1.0, fog: '#8a6a63' },
+      day: { top: '#5f83ab', bottom: '#e6eef5', ground: 0x8f98a2, groundR: 0.82, groundM: 0.04, podium: 0xa4adb7, plate: 0xb0b8c0, hemiSky: 0xffffff, hemiGround: 0x7f858c, hemiInt: 0.5, envInt: 0.95, exposure: 0.9, fog: '#cfd9e3' },
+      dusk: { top: '#2a1a35', bottom: '#d86a4a', ground: 0x1c1418, groundR: 0.55, groundM: 0.25, podium: 0x2a1e22, plate: 0x32252a, hemiSky: 0xffb27a, hemiGround: 0x1d1216, hemiInt: 0.38, envInt: 1.15, exposure: 1.0, fog: '#6b4a55' },
+      midnight: { top: '#04060c', bottom: '#131c32', ground: 0x141922, groundR: 0.62, groundM: 0.08, podium: 0x1c222d, plate: 0x232a35, hemiSky: 0x6b7cff, hemiGround: 0x05060a, hemiInt: 0.26, envInt: 0.82, exposure: 1.1, fog: '#0c1526' },
     };
   }
 
   applySceneState(scene) {
     const sc = scene || normSceneState({});
+    this._idleRev = (this._idleRev || 0) + 1;
     this.sceneState = sc;
     this.aoEnabled = !!sc.ao;
     this.taaEnabled = !!sc.taa;
     this._histValid = false;
     const r = this.renderer;
     r.shadowMap.enabled = !!sc.shadows;
-    r.shadowMap.type = THREE.VSMShadowMap;
+    r.shadowMap.type = THREE.PCFShadowMap;
     r.shadowMap.needsUpdate = true;
     const scale = Math.max(0.5, Math.min(2, Number(sc.renderScale) || 1));
     r.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2) * scale);
@@ -991,6 +1157,7 @@ class Viewer {
     // environment shell
     const isCustom = sc.env === 'custom';
     const env = this.ENV_SHELLS()[sc.env] || this.ENV_SHELLS().dark;
+    r.toneMappingExposure = isCustom ? 1.0 : (Number.isFinite(env.exposure) ? env.exposure : 1.0);
     this._applyEnvironment(sc, env, isCustom);
     this.backdrop.visible = !(isCustom && this._envState.tex);
     if (!isCustom) {
@@ -1016,8 +1183,12 @@ class Viewer {
     this.hemi.color.setHex(env.hemiSky);
     this.hemi.groundColor.setHex(env.hemiGround);
     this.hemi.intensity = isCustom ? Math.min(0.28, env.hemiInt) : env.hemiInt;
-    // studio lights
-    while (this.studioGroup.children.length) this.studioGroup.remove(this.studioGroup.children[0]);
+    // studio lights (dispose old shadow maps first so repeated scene edits do not leak GPU memory)
+    while (this.studioGroup.children.length) {
+      const old = this.studioGroup.children[0];
+      if (old && old.isLight && old.shadow && old.shadow.map) { old.shadow.map.dispose(); old.shadow.map = null; }
+      this.studioGroup.remove(old);
+    }
     const soft = Math.max(0, Math.min(3, Number(sc.shadowSoft) || 0));
     if (sc.studioOn) {
       (sc.studio || []).slice(0, 3).forEach((st, i) => {
@@ -1042,16 +1213,20 @@ class Viewer {
         if (st.shadow && sc.shadows) {
           light.castShadow = true;
           if (light.shadow) {
-            light.shadow.mapSize.set(1024, 1024);
+            // 2048 is plenty for a ~12m car stage (≈6mm/texel) and 4x cheaper than 4096 on weak GPUs;
+            // the Vogel-disk PCF in installSoftShadowChunk() turns it into a smooth penumbra.
+            const maxTex = this.renderer.capabilities.maxTextureSize || 2048;
+            const mapSz = i === 0 ? (maxTex >= 2048 ? 2048 : 1024) : 1024;
+            light.shadow.mapSize.set(mapSz, mapSz);
             if (light.shadow.camera) {
               const cam = light.shadow.camera;
-              if (cam.isOrthographicCamera) { cam.left = -6; cam.right = 6; cam.top = 6; cam.bottom = -6; cam.near = 1; cam.far = 30; }
+              if (cam.isOrthographicCamera) { cam.left = -6; cam.right = 6; cam.top = 6; cam.bottom = -6; cam.near = 0.5; cam.far = 30; }
               else { cam.near = 0.3; cam.far = 40; }
               cam.updateProjectionMatrix();
             }
-            light.shadow.bias = -0.0003; light.shadow.normalBias = 0.018;
-            light.shadow.radius = 2.5 + soft * 4.5;
-            if ('blurSamples' in light.shadow) light.shadow.blurSamples = 10 + Math.round(soft * 4);
+            light.shadow.bias = -0.00022; light.shadow.normalBias = 0.032;
+            // penumbra radius in shadow-map texels (consumed by the Vogel disk sampler)
+            light.shadow.radius = light.isDirectionalLight ? (2.2 + soft * 2.3) : (1.2 + soft * 1.1);
           }
         }
         if (targetObj) { light.target = targetObj; this.studioGroup.add(targetObj); }
@@ -1064,7 +1239,7 @@ class Viewer {
 
   _contactShadowTexture() {
     if (this._contactTex) return this._contactTex;
-    const SZ = 128;
+    const SZ = 160;
     const cv = document.createElement('canvas'); cv.width = cv.height = SZ;
     const ctx = cv.getContext('2d');
     const img = ctx.createImageData(SZ, SZ);
@@ -1072,8 +1247,9 @@ class Viewer {
       const ny = ((y + 0.5) / SZ) * 2 - 1;
       for (let x = 0; x < SZ; x++) {
         const nx = ((x + 0.5) / SZ) * 2 - 1;
-        const d = Math.sqrt(nx * nx + ny * ny);
-        const a = Math.pow(Math.max(0, 1 - d), 1.35) * 0.9;
+        // rounded-rect superellipse footprint: denser under the body, soft edge falloff
+        const d = Math.pow(Math.pow(Math.abs(nx), 2.6) + Math.pow(Math.abs(ny), 2.6), 1 / 2.6);
+        const a = Math.pow(Math.max(0, 1 - d), 1.45) * 0.96;
         const i = (y * SZ + x) * 4;
         img.data[i] = 0; img.data[i + 1] = 0; img.data[i + 2] = 0; img.data[i + 3] = Math.round(a * 255);
       }
@@ -1082,6 +1258,31 @@ class Viewer {
     this._contactTex = new THREE.CanvasTexture(cv);
     this._contactTex.colorSpace = THREE.NoColorSpace;
     return this._contactTex;
+  }
+
+  _tireShadowTexture() {
+    if (this._tireTex) return this._tireTex;
+    const SZ = 96;
+    const cv = document.createElement('canvas'); cv.width = cv.height = SZ;
+    const ctx = cv.getContext('2d');
+    const img = ctx.createImageData(SZ, SZ);
+    for (let y = 0; y < SZ; y++) {
+      const ny = ((y + 0.5) / SZ) * 2 - 1;
+      for (let x = 0; x < SZ; x++) {
+        const nx = ((x + 0.5) / SZ) * 2 - 1;
+        const d = Math.sqrt(nx * nx * 0.82 + ny * ny * 0.82);
+        // dense contact core under the tyre patch with a soft halo
+        const core = Math.pow(Math.max(0, 1 - d), 1.15) * 0.94;
+        const halo = Math.pow(Math.max(0, 1 - Math.min(1, d * 1.25)), 2.6) * 0.34;
+        const a = Math.min(1, core + halo);
+        const i = (y * SZ + x) * 4;
+        img.data[i] = 0; img.data[i + 1] = 0; img.data[i + 2] = 0; img.data[i + 3] = Math.round(a * 255);
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    this._tireTex = new THREE.CanvasTexture(cv);
+    this._tireTex.colorSpace = THREE.NoColorSpace;
+    return this._tireTex;
   }
 
   _applyEnvironment(sc, env, isCustom) {
@@ -1130,6 +1331,7 @@ class Viewer {
       this.scene.environmentIntensity = i2; this.scene.backgroundIntensity = i2;
       this.backdrop.visible = false;
       this._histValid = false;
+      this._idleRev = (this._idleRev || 0) + 1;
     }).catch((err) => {
       if (token !== st.token) return;
       st.loading = false; st.tex = null; st.pmrem = null;
@@ -1182,6 +1384,7 @@ class Viewer {
     this.glowRT = new THREE.WebGLRenderTarget(qw, qh, { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, format: THREE.RGBAFormat, type: THREE.UnsignedByteType, depthBuffer: true });
     this.glowRT.texture.colorSpace = THREE.NoColorSpace;
     this.compIdx = 0; this._histValid = false;
+    this._maskReady = false; this._bloomValid = false; this._maskSigVal = '';
     const u = this.compMat.uniforms;
     u.tDiffuse.value = this.rt.texture; u.tDepth.value = dt; u.tGlass.value = this.glassRT.texture; u.tBeam.value = this.beamRT.texture; u.tBloom.value = this.bloomA.texture;
     u.uTexel.value.set(1 / rw, 1 / rh); u.uSize.value.set(rw, rh);
@@ -1201,10 +1404,13 @@ class Viewer {
     });
     const r = this.renderer;
     const prevColor = r.getClearColor(new THREE.Color()), prevAlpha = r.getClearAlpha();
+    const prevFog = this.scene.fog;
+    this.scene.fog = null; // fog colour must never bleed into the glass / glow masks
     r.setClearColor(0x000000, 1);
     r.setRenderTarget(this.glassRT);
     r.clear();
     r.render(this.scene, this.camera);
+    this.scene.fog = prevFog;
     r.setClearColor(prevColor, prevAlpha);
     for (const [o, m] of savedMeshes) o.material = m;
     for (const [o, v] of savedVis) o.visible = v;
@@ -1214,7 +1420,7 @@ class Viewer {
     if (!this._glowMatCache) this._glowMatCache = new Map();
     let m = this._glowMatCache.get(tex);
     if (!m) {
-      m = new THREE.MeshBasicMaterial({ map: tex, color: 0xffffff, toneMapped: false, depthWrite: true, depthTest: true, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, transparent: true });
+      m = new THREE.MeshBasicMaterial({ map: tex, color: 0xffffff, toneMapped: false, depthWrite: true, depthTest: true, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, transparent: true, fog: false });
       this._glowMatCache.set(tex, m);
     }
     return m;
@@ -1222,7 +1428,7 @@ class Viewer {
 
   _renderGlowMask() {
     if (!this.glowRT) return false;
-    if (!this._glowBlack) this._glowBlack = new THREE.MeshBasicMaterial({ color: 0x000000, toneMapped: false, depthWrite: true, depthTest: true, side: THREE.DoubleSide });
+    if (!this._glowBlack) this._glowBlack = new THREE.MeshBasicMaterial({ color: 0x000000, toneMapped: false, depthWrite: true, depthTest: true, side: THREE.DoubleSide, fog: false });
     const car = this.carGroup;
     const savedVis = [], savedMeshes = [];
     let glowCount = 0;
@@ -1249,11 +1455,14 @@ class Viewer {
     if (glowCount > 0) {
       const r = this.renderer;
       const prevBg = this.scene.background, prevColor = r.getClearColor(new THREE.Color()), prevAlpha = r.getClearAlpha();
+      const prevFog = this.scene.fog;
       this.scene.background = null;
+      this.scene.fog = null; // fogged black occluder would turn into a bright fog-coloured silhouette in the glow mask
       r.setRenderTarget(this.glowRT);
       r.setClearColor(0x000000, 1);
       r.clear();
       r.render(this.scene, this.camera);
+      this.scene.fog = prevFog;
       r.setClearColor(prevColor, prevAlpha);
       this.scene.background = prevBg;
     }
@@ -1282,30 +1491,46 @@ class Viewer {
     r.clear();
     r.render(this.scene, this.camera);
     if (!taaOn) { this.camera.clearViewOffset(); this.camera.updateProjectionMatrix(); }
-    // glass mask pass (uses unjittered projection for stable edge sampling)
-    if (this.aoEnabled || true) this._renderGlassMask();
+    // glass / glow masks only change with the camera or the car pose: skip the two extra
+    // full-car mask passes (and the bloom blur) when nothing moved.
+    const needMask = this._maskSig() !== this._maskSigVal || !this._maskReady;
+    if (needMask) this._renderGlassMask();
     if (taaOn) { this.camera.clearViewOffset(); this.camera.updateProjectionMatrix(); }
     // lamp / interior emissive bloom: dedicated emissive mask pass (1/4 res) + separable blur (2 passes)
+    const lsNow = this.lightState || {};
+    const wantGlow = !!(lsNow.head || lsNow.tail || lsNow.interior || lsNow.reverse);
     if (this.bloomA && this.bloomB) {
-      const hasGlow = this._renderGlowMask();
-      if (hasGlow) {
-        const q = this.postQuad;
-        const bx = 1 / this.bloomA.width, by = 1 / this.bloomA.height;
-        const blur = (src, dst, dx, dy) => {
-          this.bloomBlurMat.uniforms.tDiffuse.value = src.texture;
-          this.bloomBlurMat.uniforms.uDir.value.set(dx, dy);
-          q.material = this.bloomBlurMat;
-          r.setRenderTarget(dst); r.clear(); r.render(this.postScene, this.postCam);
-        };
-        blur(this.glowRT, this.bloomB, bx, 0);
-        blur(this.bloomB, this.bloomA, 0, by);
-        for (const k of [1.5, 2.2]) {
-          blur(this.bloomA, this.bloomB, bx * k, 0);
-          blur(this.bloomB, this.bloomA, 0, by * k);
+      if (needMask || (wantGlow && !this._bloomValid)) {
+        const hasGlow = this._renderGlowMask();
+        if (hasGlow) {
+          const q = this.postQuad;
+          const bx = 1 / this.bloomA.width, by = 1 / this.bloomA.height;
+          const blur = (src, dst, dx, dy) => {
+            this.bloomBlurMat.uniforms.tDiffuse.value = src.texture;
+            this.bloomBlurMat.uniforms.uDir.value.set(dx, dy);
+            q.material = this.bloomBlurMat;
+            r.setRenderTarget(dst); r.clear(); r.render(this.postScene, this.postCam);
+          };
+          blur(this.glowRT, this.bloomB, bx, 0);
+          blur(this.bloomB, this.bloomA, 0, by);
+          for (const k of [1.25, 1.8]) {
+            blur(this.bloomA, this.bloomB, bx * k, 0);
+            blur(this.bloomB, this.bloomA, 0, by * k);
+          }
+          q.material = this.compMat;
+          this._bloomValid = true;
+        } else {
+          this._bloomValid = false;
         }
-        q.material = this.compMat;
+        // only cache the masks once glow state is settled (or when no lamp is on)
+        if (this._bloomValid || !wantGlow) {
+          this._maskSigVal = this._maskSig();
+          this._maskReady = true;
+        }
+      }
+      if (this._bloomValid) {
         u.tBloom.value = this.bloomA.texture;
-        u.uBloom.value = 2.2;
+        u.uBloom.value = 1.15;
       } else {
         u.uBloom.value = 0.0;
       }
@@ -1347,11 +1572,13 @@ class Viewer {
     u.tDiffuse.value = this.rt.texture;
     u.tGlass.value = this.glassRT.texture;
     u.uAO.value = this.aoEnabled ? 1 : 0;
-    u.uAOStrength.value = Number(this.aoStrength) || 1.2;
+    u.uAOStrength.value = Number(this.aoStrength) || 2.4;
+    u.uTanHalf.value = Math.tan(THREE.MathUtils.degToRad((Number(this.camera.fov) || 34) * 0.5));
+    u.uAspect.value = Number(this.camera.aspect) || 1.6;
     u.uGlass.value = 1;
     u.uTAA.value = taaOn ? 1 : 0;
     u.uHistoryOk.value = this._histValid ? 1 : 0;
-    u.uBlend.value = moving ? 0.42 : 0.12;
+    u.uBlend.value = moving ? 0.32 : 0.12;
     u.uAperture.value = dof ? Number(p.aperture) : 0;
     u.uFocus.value = dof ? Math.max(0.4, Number(p.focus) || 6) : 10;
     this.postQuad.material = this.compMat;
@@ -1444,7 +1671,59 @@ class Viewer {
     }
     if (!this.photo.active) this.controls.update();
     else this._controlPhotoCamera(dt);
+    // on-demand rendering: when nothing moved / changed, skip the whole pipeline.
+    // A periodic safety refresh (500ms) still picks up any async texture/material updates.
+    if (this.photo.active || this.tween) {
+      this._lastSig = ''; this._lastRenderedAt = now;
+      this._renderFrame();
+      return;
+    }
+    const sig = this._frameSig();
+    const same = sig === this._lastSig;
+    // render a short convergence burst (TAA needs ~40 frames after a change) before idling
+    if (same && this._stillFrames >= 40 && (now - (this._lastRenderedAt || 0)) < 500) return;
+    this._stillFrames = same ? this._stillFrames + 1 : 0;
+    this._lastSig = sig; this._lastRenderedAt = now;
     this._renderFrame();
+  }
+
+  _frameSig() {
+    const c = this.camera, t = this.controls.target;
+    const f = (n) => (Math.round(n * 10000) / 10000);
+    let s = [this._idleRev, this.stage.clientWidth, this.stage.clientHeight,
+      f(c.position.x), f(c.position.y), f(c.position.z),
+      f(c.quaternion.x), f(c.quaternion.y), f(c.quaternion.z), f(c.quaternion.w),
+      f(t.x), f(t.y), f(t.z), f(c.fov), f(c.zoom)].join(',');
+    const a = this.anim;
+    if (a) s += '|a' + (a.time || 0).toFixed(4) + (a.playing ? 'p' : '') + (a.speed || 1) + (a.direction || 1);
+    if (this.layers && this.layers.length) {
+      s += '|l';
+      for (const L of this.layers) s += (L.time || 0).toFixed(4) + (L.playing ? 'p' : '') + (L.speed || 1);
+    }
+    if (this.doorStates) {
+      for (const k of ['L', 'R']) {
+        const st = this.doorStates[k];
+        if (st) s += '|d' + k + (st.t || 0).toFixed(4) + (st.playing ? 'p' : '') + (st.target || 0);
+      }
+    }
+    s += '|p' + this.particles.length + (this.engineOn ? 'e' : '') + (this.backfireFlash > 0 ? 'b' : '');
+    s += '|st' + f(this.steerAngle || 0);
+    s += '|L' + JSON.stringify(this.lightState || {}) + JSON.stringify(this.lightColors || {});
+    s += '|S' + JSON.stringify(this.sceneState || {});
+    return s;
+  }
+
+  // signature for the cached glass / glow masks (camera pose + car pose only; no TAA jitter)
+  _maskSig() {
+    const c = this.camera;
+    const f = (n) => (Math.round(n * 10000) / 10000);
+    let s = [this._idleRev, f(c.position.x), f(c.position.y), f(c.position.z),
+      f(c.quaternion.x), f(c.quaternion.y), f(c.quaternion.z), f(c.quaternion.w),
+      f(c.fov), f(c.zoom), f(c.aspect), f(c.near), f(c.far)].join(',');
+    if (this.anim) s += '|' + (this.anim.time || 0).toFixed(4);
+    if (this.layers) for (const L of this.layers) s += '|' + (L.time || 0).toFixed(4);
+    if (this.doorStates) for (const k of ['L', 'R']) { const st = this.doorStates[k]; if (st) s += '|' + (st.t || 0).toFixed(4); }
+    return s;
   }
 
   _tex(url, nonColor, alpha, channel = 0) {
@@ -1464,6 +1743,7 @@ class Viewer {
       t.flipY = false;
       entry.tex = t;
       entry.cbs.forEach((fn) => { try { fn(t); } catch (e) { console.error(e); } });
+      this._idleRev = (this._idleRev || 0) + 1;
     }, undefined, () => {});
     return entry;
   }
@@ -1584,7 +1864,7 @@ class Viewer {
       pf.uFlakeColor.value.set(p.color || '#ffffff').lerp(new THREE.Color('#ffffff'), 0.42);
     }
     if (mat.userData._paintType !== type) { mat.userData._paintType = type; mat.needsUpdate = true; }
-    mat.envMapIntensity = 1.22 + 0.38 * cc;
+    mat.envMapIntensity = 1.04 + 0.34 * cc;
     const baseCol = new THREE.Color(p.color || '#c0392b');
     mat.color.copy(baseCol).multiplyScalar(1 - 0.045 * cc);
   }
@@ -2098,6 +2378,7 @@ class Viewer {
   }
 
   setLightState(st) {
+    this._idleRev = (this._idleRev || 0) + 1;
     this.lightState = Object.assign({ head: false, tail: false, reverse: false, interior: false, underglow: false }, st || {});
     this.refreshLightMaterials();
     if (this.cfgRef) { this._buildLightFixtures(this.cfgRef); this._buildUnderglow(this.cfgRef); this._refreshExhaustReady(); }
@@ -2746,6 +3027,8 @@ class Viewer {
     this.skinnedParts = [];
     this.wheelRigs = [];
     this.doorStates = { L: null, R: null };
+    if (this.tireShadowGroup) { this.tireShadowGroup.visible = false; for (const m of this.tireShadowGroup.children) m.visible = false; }
+    if (this.contactShadow) this.contactShadow.visible = false;
     this.carGroup.position.set(0, 0, 0);
     this.rigRoot.position.set(0, 0, 0);
     this.carGroup.quaternion.identity();
@@ -2787,6 +3070,7 @@ class Viewer {
 
   async rebuild(manifest, cfg, opts = {}) {
     const token = ++this.rebuildSeq;
+    this._idleRev = (this._idleRev || 0) + 1;
     this.manifest = manifest;
     if (!manifest) return null;
     this.cfgRef = cfg;
@@ -2961,15 +3245,43 @@ class Viewer {
     if (this.contactShadow && !box.isEmpty()) {
       const cs = box.getSize(new THREE.Vector3());
       const cc = box.getCenter(new THREE.Vector3());
-      this.contactShadow.position.set(cc.x, 0.016, cc.z);
-      this.contactShadow.scale.set(Math.max(1.2, cs.x * 1.08), Math.max(0.8, cs.z * 1.55), 1);
+      this.contactShadow.position.set(cc.x, 0.018, cc.z);
+      this.contactShadow.scale.set(Math.max(1.2, cs.x * 1.02), Math.max(0.8, cs.z * 1.34), 1);
       this.contactShadow.visible = true;
+      // tire contact patches straight under the four wheels
+      if (this.tireShadowGroup) {
+        const tw = new THREE.Vector3();
+        const n = this.tireShadowGroup.children.length;
+        for (let i = 0; i < n; i++) this.tireShadowGroup.children[i].visible = false;
+        if (this.wheelRigs.length) {
+          this.wheelRigs.forEach((wr, i) => {
+            const m = this.tireShadowGroup.children[i];
+            if (!m) return;
+            tw.copy(wr.center).applyMatrix4(this.carGroup.matrixWorld);
+            m.position.set(tw.x, 0.021, tw.z);
+            m.scale.set(0.86, 0.62, 1);
+            m.visible = true;
+          });
+        } else {
+          // fallback: approximate four tire positions from the footprint
+          const offX = cs.x * 0.31, offZ = cs.z * 0.36;
+          [[-offX, -offZ], [-offX, offZ], [offX, -offZ], [offX, offZ]].forEach((o, i) => {
+            const m = this.tireShadowGroup.children[i];
+            if (!m) return;
+            m.position.set(cc.x + o[0], 0.021, cc.z + o[1]);
+            m.scale.set(0.82, 0.58, 1);
+            m.visible = true;
+          });
+        }
+        this.tireShadowGroup.visible = true;
+      }
     }
     this.anim.active = !!this.anim.anim;
     if (this.anim.anim && this.anim.parsed) this.applyAnimationFrame(this.anim.time * this.anim.fps);
     else { this.doorStates = { L: null, R: null }; this.resetPose(); }
     // lighting fixtures, emissive maps, underglow, exhaust readiness & steering
     this.sceneState = (typeof S !== 'undefined' && S.scene) ? S.scene : this.sceneState;
+    this._histValid = false;
     this.syncLighting(cfg, this.sceneState ? this.sceneState.lights : this.lightState);
     this.steerAngle = 0;
     this.setSteer(cfg.steer ? cfg.steer.angle : 0);
