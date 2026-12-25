@@ -557,10 +557,21 @@ def sanitize_config(m, cfg):
     # suspension ride heights (mm, + raises the body relative to that axle's wheels; 0 = stock).
     # Legacy configs stored a single numeric ``rideHeight`` -> apply to both axles.
     legacy_ride = sw.get("rideHeight") if sw.get("rideHeight") is not None else dw.get("rideHeight", 0.0)
+    # Brake disc and caliper scale independently; legacy single `brakeScale` seeds both.
+    _legacy_sw = sw.get("brakeScale") if isinstance(sw.get("brakeScale"), (int, float)) else None
+    _legacy_dw = dw.get("brakeScale", 1.0)
+    _disc_src = sw.get("brakeDiscScale")
+    if _disc_src is None: _disc_src = _legacy_sw if _legacy_sw is not None else dw.get("brakeDiscScale", _legacy_dw)
+    _cal_src = sw.get("brakeCaliperScale")
+    if _cal_src is None: _cal_src = _legacy_sw if _legacy_sw is not None else dw.get("brakeCaliperScale", _legacy_dw)
+    _brake_disc_scale = round(_f(_disc_src, _legacy_dw, 0.5, 1.6), 2)
+    _brake_caliper_scale = round(_f(_cal_src, _legacy_dw, 0.5, 1.6), 2)
     out["wheels"] = {
         "hub": hub, "tyre": tyre, "brake": brake, "front": front,
         "staggered": staggered, "rear": rear,
-        "brakeScale": round(_f(sw.get("brakeScale"), dw.get("brakeScale", 1.0), 0.5, 1.6), 2),
+        "brakeScale": _brake_caliper_scale,
+        "brakeDiscScale": _brake_disc_scale,
+        "brakeCaliperScale": _brake_caliper_scale,
         "rideHeightFront": int(round(_f(sw.get("rideHeightFront"), _f(legacy_ride, dw.get("rideHeightFront", 0.0), -80.0, 80.0), -80.0, 80.0))),
         "rideHeightRear": int(round(_f(sw.get("rideHeightRear"), _f(legacy_ride, dw.get("rideHeightRear", 0.0), -80.0, 80.0), -80.0, 80.0))),
         # auto ground placement: rest the whole car naturally on its tyres (actual tyre sizes);
@@ -655,7 +666,7 @@ def sanitize_config(m, cfg):
     # interior glow mask can be inverted per car (packed ARM.R authored dark = emit)
     _di = dl.get("interior") if isinstance(dl.get("interior"), dict) else {}
     _si = sl.get("interior") if isinstance(sl.get("interior"), dict) else {}
-    out["lights"]["interior"]["invert"] = _bool_or(_si.get("invert"), _di.get("invert", False))
+    out["lights"]["interior"]["invert"] = _bool_or(_si.get("invert"), _di.get("invert", True))
     db = dl.get("beam") if isinstance(dl.get("beam"), dict) else {}
     sb = sl.get("beam") if isinstance(sl.get("beam"), dict) else {}
     out["lights"]["beam"] = {
@@ -1152,7 +1163,8 @@ def build_plan(m, cfg, options, job_id, label):
             width_m = dims["width"] / 1000.0
             hub_radial = rim_r / h_outer
             w_scale = width_m / tw
-            brake_scale = hub_radial * cw.get("brakeScale", 1.0)
+            brake_scale = hub_radial * float(cw.get("brakeCaliperScale", cw.get("brakeScale", 1.0)) or 1.0)
+            disc_scale = hub_radial * float(cw.get("brakeDiscScale", cw.get("brakeScale", 1.0)) or 1.0)
             ride_m = ride_f if axle == "front" else ride_r
             # Stock hub bone position + suspension (vertical) + body-kit track + user hub offset.
             # Lateral + = outward; hub+tyre and brake+disk get independent lateral offsets.
@@ -1186,7 +1198,7 @@ def build_plan(m, cfg, options, job_id, label):
                          "remap": {"innerNatural": t_inner, "outerNatural": t_outer,
                                    "innerTarget": rim_r, "outerTarget": outer_r, "widthScale": w_scale}},
                 "disk": {"path": (disk["L"] if corner.endswith("L") else disk["R"]) if disk else None,
-                         "scale": [brake_scale, brake_scale, 1.0], "radial": brake_scale},
+                         "scale": [disc_scale, disc_scale, 1.0], "radial": disc_scale},
                 "brake": {"path": brake["paths"].get(corner) if brake else None,
                           "scale": [brake_scale, brake_scale, brake_scale]},
                 "tyreOuterRadius": outer_r, "rimRadius": rim_r, "hubOuterRadius": h_outer,

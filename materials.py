@@ -188,10 +188,15 @@ PAINT_TYPE_DEFAULTS = {
 # ---------------------------------------------------------------------------
 def parse_props(path):
     """Parse .props.txt -> parent, vectors, scalars, textures (named!), switches."""
-    out = {"parent": "", "vectors": {}, "scalars": {}, "textures": {}, "switches": {}}
+    out = {"parent": "", "vectors": {}, "scalars": {}, "textures": {}, "switches": {}, "uv_channels": {}}
     if not path or not os.path.exists(path):
         return out
     text = Path(path).read_text(encoding="utf-8", errors="ignore")
+    # TextureStreamingData blocks declare the UV set each texture samples, e.g.
+    #   UVChannelIndex = 0 / TextureName = TEX_Glass_N  ->  glass normal actually samples UV0.
+    for _m in re.finditer(r"UVChannelIndex\s*=\s*(\d+)\s+TextureName\s*=\s*([^\s}]+)", text):
+        _tn = os.path.splitext(os.path.basename(_m.group(2)))[0].lower()
+        out["uv_channels"][_tn] = int(_m.group(1))
     m = re.search(r"Parent\s*=\s*\w+'(.*?)'", text)
     if m:
         out["parent"] = m.group(1).split(".")[-1].split("/")[-1]
@@ -621,10 +626,23 @@ def resolve_material(name, index, mat_path, props_path, car_id):
         #   colors: FrameColor / LineColor / BackColor / FrontColor(FrontColor2,GlassColor)
         #   opacities: OpacityFrame / OpacityLine / OpacityBack / OpacityFront(OpacityFront2)
         # The server bakes tint (sRGB) + alpha maps from these values for preview & Blender.
-        # Glass is the one material family whose textures sample the SECOND UV set
-        # (MAT_Common_Glass TextureStreamingData: TEX_Glass_Mask -> UVChannelIndex 1).
-        for _gslot in ("normal", "mask", "glassTint", "glassAlpha"):
-            uv[_gslot] = 1
+        # Glass mask / baked tint / alpha sample the SECOND UV set (MAT_Common_Glass
+        # TextureStreamingData: TEX_Glass_Mask -> UVChannelIndex 1).  The glass normal texture is
+        # independent: its UV set comes from the per-texture TextureStreamingData entry (TEX_Glass_N
+        # is UV0 on Corvette C6 / Ferrari 812, matching the texture layout); only fall back to the
+        # mask channel when the props file does not declare it.
+        _uvch = props.get("uv_channels") or {}
+        def _tex_uv(rel, default_ch):
+            if rel:
+                _stem = os.path.splitext(os.path.basename(rel))[0].lower()
+                if _stem in _uvch:
+                    return int(_uvch[_stem])
+            return int(default_ch)
+        _mask_ch = _tex_uv(mask_tex, 1)
+        uv["mask"] = _mask_ch
+        uv["glassTint"] = _mask_ch
+        uv["glassAlpha"] = _mask_ch
+        uv["normal"] = _tex_uv(normal, 0)
         def _c(vec, key, default):
             v = vectors.get(key)
             if isinstance(v, (list, tuple)) and len(v) >= 3:

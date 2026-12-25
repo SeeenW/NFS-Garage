@@ -338,11 +338,14 @@ def build_material(name, spec):
         if ptype == "solid":
             metallic = min(metallic, 0.12); roughness = max(roughness, 0.38); clearcoat = min(clearcoat, 0.5)
         elif ptype == "pearl":
-            metallic = min(metallic, 0.5); roughness = 0.24
+            metallic = min(1.0, min(metallic, 0.5) + 0.04); roughness = 0.24 * 0.86
         elif ptype == "matte":
             metallic = 0.04; roughness = max(0.62, roughness); clearcoat = 0.0
         elif ptype == "chameleon":
-            metallic = max(0.75, metallic); roughness = 0.2
+            metallic = min(1.0, max(0.75, metallic) + 0.07); roughness = 0.2 * 0.86
+        elif ptype == "metallic":
+            # match preview wet-look paint: slightly denser metallic flake layer, sharper base
+            metallic = min(1.0, metallic + 0.07); roughness = roughness * 0.86
         if ptype in ("pearl", "chameleon"):
             lw = nodes.new("ShaderNodeLayerWeight")
             lw.inputs["Blend"].default_value = 0.35 if ptype == "pearl" else 0.5
@@ -377,11 +380,12 @@ def build_material(name, spec):
         set_in(b, "Metallic", metallic)
         set_in(b, "Roughness", roughness)
         set_in(b, ["Coat Weight", "Clearcoat"], clearcoat)
-        set_in(b, ["Coat Roughness", "Clearcoat Roughness"], max(0.012, float(spec.get("clearcoatRoughness", 0.06)) * 0.55))
+        # sharp glossy coat (preview uses ~0.016 min roughness) + stronger coat Fresnel (F0 ~0.07)
+        set_in(b, ["Coat Roughness", "Clearcoat Roughness"], max(0.012, float(spec.get("clearcoatRoughness", 0.06)) * 0.45))
         set_in(b, "IOR", 1.55)
         for _cand in ("Coat IOR", "Clearcoat IOR"):
             try:
-                b.inputs[_cand].default_value = 1.55
+                b.inputs[_cand].default_value = 1.72
                 break
             except Exception:
                 pass
@@ -396,8 +400,8 @@ def build_material(name, spec):
                 vor.inputs["Scale"].default_value = 78.0 + float(spec.get("paintFlakeSize") or 6.0) * 7.0
                 links.new(tc.outputs["Object"], vor.inputs["Vector"])
                 bump = nodes.new("ShaderNodeBump")
-                bump.inputs["Strength"].default_value = min(0.45, 0.12 + flake * 0.28)
-                bump.inputs["Distance"].default_value = 0.003
+                bump.inputs["Strength"].default_value = min(0.34, 0.06 + flake * 0.2)
+                bump.inputs["Distance"].default_value = 0.0015
                 links.new(vor.outputs["Distance"], bump.inputs["Height"])
                 links.new(bump.outputs["Normal"], b.inputs["Normal"])
             except Exception as e:

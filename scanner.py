@@ -358,6 +358,12 @@ def is_fullstock_dir(dir_rel):
 # ---------------------------------------------------------------------------
 # PSA animation scan
 # ---------------------------------------------------------------------------
+def _is_aux_anim_bone(name):
+    """IK / helper tracks that never correspond to an exportable skeleton bone."""
+    n = str(name or "").strip().lower()
+    return n.startswith(("ik-", "ik_", "ik.", "fk-", "fk_", "fk."))
+
+
 def read_psa_info(path, root_bones=None):
     try:
         b = Path(path).read_bytes()
@@ -403,7 +409,10 @@ def read_psa_info(path, root_bones=None):
         bs = set(root_bones)
         # Only bones that actually move need to exist on the car's skeleton; the generic
         # 56-bone list always contains extra wheel bones that many cars do not export.
-        check = active or bones
+        # IK / helper tracks that are not exportable bones are ignored when checking.
+        check = [b for b in (active or bones) if not _is_aux_anim_bone(b)]
+        if not check:
+            check = active or bones
         compatible = all(b in bs for b in check)
     return {
         "bones": bones, "boneCount": nb, "frames": frames, "fps": 30,
@@ -760,7 +769,12 @@ def detect_anim_transform(workspace, anim_id, info, part_paths, root_gltf, cache
 
 ANIM_KEYWORDS = [
     ("drs", "DRS 尾翼开合"),
+    ("softtop_door", "敞篷 · 车窗开合"),
+    ("softtop", "敞篷开合"),
+    ("convertible", "敞篷开合"),
+    ("soft", "敞篷开合"),
     ("door", "车门开合"),
+    ("rearkit", "后舱盖动作"),
     ("rearwing", "尾翼升降"),
     ("rrarwing", "尾翼升降"),
     ("spoiler", "尾翼升降"),
@@ -1947,13 +1961,25 @@ def build_manifest(car, workspace=None):
         if not options:
             continue
         if stock_id is None:
-            stock_id = options[0]["id"]
-            # A slot without a FullStock part (e.g. GT-R spoiler: Tuning/Spoiler/SM_Spoiler_0000)
-            # promotes its 0000 option to "原厂".
-            for o in options:
-                if o["id"] == stock_id:
-                    o["label"] = _option_label(kind, o["code"], o["name"], "stock", True)
-                    o["stock"] = True
+            if kind == "spoiler" and not any(k in car_id for k in STOCK_SPOILER_IN_KIT) and not any(o.get("code") == "0000" for o in options):
+                # No FullStock spoiler and no stock-coded 0000 mesh: the tuning wings are optional
+                # accessories (e.g. Dodge Viper rear wing).  Add an explicit "not installed" stock
+                # option instead of forcing the first tuning wing onto the car.
+                for o in options:
+                    o["stock"] = False
+                none_opt = {"id": "__none__", "name": "", "code": "", "kind": kind, "group": "none", "stock": True,
+                            "side": None, "extra": None, "tris": 0, "verts": 0, "materials": [], "url": "",
+                            "label": "不安装（原厂无尾翼）"}
+                options.insert(0, none_opt)
+                stock_id = "__none__"
+            else:
+                stock_id = options[0]["id"]
+                # A slot without a FullStock part (e.g. GT-R spoiler: Tuning/Spoiler/SM_Spoiler_0000)
+                # promotes its 0000 option to "原厂".
+                for o in options:
+                    if o["id"] == stock_id:
+                        o["label"] = _option_label(kind, o["code"], o["name"], "stock", True)
+                        o["stock"] = True
         if kind == "spoiler" and any(k in car_id for k in STOCK_SPOILER_IN_KIT):
             # This car's rear kit mesh already contains the stock wing (Zonda Cinque).  Give the
             # slot an explicit stock option that keeps the embedded wing; 不安装 hides it and the
@@ -2247,7 +2273,55 @@ def build_manifest(car, workspace=None):
         kits.append({"id": g, "label": "套件包 %s" % g, "parts": parts_map, "wheels": wheels_map})
 
     # ---- animations ---------------------------------------------------------
+    # Animations may drive bones that live on separate skinned accessories rather than on the
+    # car's root skeleton (e.g. BMW i8 Roadster soft-top mesh has its own ANC_Softtop_* skeleton).
+    # Collect bones from every stock body part glTF so such animations are recognised.
+    anim_bone_universe = list(root_bones)
+    _seen_ub = set(anim_bone_universe)
+    for r in records:
+        if r.get("group") != "stock":
+            continue
+        if r.get("kind") not in ("base", "front_kit", "rear_kit", "hood", "spoiler", "interior", "misc", "engine", "root"):
+            continue
+        relp = r.get("id")
+        if not relp or not str(relp).lower().endswith(".gltf"):
+            continue
+        try:
+            gj = load_gltf(workspace / relp)
+        except Exception:
+            continue
+        if not isinstance(gj, dict):
+            continue
+        _nodes = gj.get("nodes") or []
+        for _sk in (gj.get("skins") or []):
+            for _ji in (_sk.get("joints") or []):
+                if isinstance(_ji, int) and 0 <= _ji < len(_nodes):
+                    _nm = _nodes[_ji].get("name")
+                    if _nm and _nm not in _seen_ub:
+                        _seen_ub.add(_nm)
+                        anim_bone_universe.append(_nm)
+
     animations = []
+
+    def _car_anim_meta(filename, active):
+        """Label + door sides for a car animation.  Composite actions (e.g. a convertible roof or
+        rear-deck sequence that also nudges a door trim bone) are not classified as door-only."""
+        lbl = anim_label(filename, "car")
+        ds = _door_sides_of(active)
+        act = active or []
+        lowf = filename.lower()
+        door_n = sum(1 for b in act if "door" in b.lower())
+        if ds and "door" not in lowf and door_n * 2 < max(1, len(act)):
+            ds = {}
+        clean = filename.replace("ANC_", "").replace("_Anim", "").replace(".psa", "")
+        generic = lbl in ("车身动作", clean)
+        if generic and act:
+            glass_n = sum(1 for b in act if "glass" in b.lower())
+            if ds:
+                lbl = "车门开合"
+            elif glass_n * 2 >= len(act):
+                lbl = "车窗开合"
+        return lbl, ds
 
     def collect_anims(base, group, prefix="", recursive=False):
         if not base.exists():
@@ -2257,16 +2331,20 @@ def build_manifest(car, workspace=None):
             for f in sorted(files):
                 if not f.lower().endswith(".psa"):
                     continue
-                info = read_psa_info(Path(root) / f, root_bones)
+                info = read_psa_info(Path(root) / f, anim_bone_universe)
                 if not info:
                     continue
                 rel = ws_rel(Path(root) / f, workspace)
+                if group == "car":
+                    lbl_, ds_ = _car_anim_meta(f, info["activeBones"])
+                else:
+                    lbl_, ds_ = anim_label(f, group), _door_sides_of(info["activeBones"])
                 animations.append({
-                    "id": rel, "file": rel, "name": f, "label": anim_label(f, group),
+                    "id": rel, "file": rel, "name": f, "label": lbl_,
                     "group": group, "frames": info["frames"], "fps": info["fps"],
                     "activeBones": info["activeBones"], "boneCount": info["boneCount"],
                     "compatible": info["compatible"],
-                    "doorSides": _door_sides_of(info["activeBones"]),
+                    "doorSides": ds_,
                 })
 
     collect_anims(main / "Animation", "car")
@@ -2282,7 +2360,7 @@ def build_manifest(car, workspace=None):
             if f in seen_common:
                 continue
             seen_common.add(f)
-            info = read_psa_info(common_dir / f, root_bones)
+            info = read_psa_info(common_dir / f, anim_bone_universe)
             if not info or not info["compatible"] or not info["activeBones"]:
                 continue
             rel = ws_rel(common_dir / f, workspace)
@@ -2293,6 +2371,35 @@ def build_manifest(car, workspace=None):
                 "compatible": True,
                 "doorSides": _door_sides_of(info["activeBones"]),
             })
+
+    # ---- synchronized animation groups (multi-part actions such as a convertible roof) ----
+    # Several PSA files can be designed to play together: identical frame count, disjoint bones,
+    # neither being an independent left/right door animation.  Mark them as sync twins so the
+    # preview plays the companion tracks automatically at the same timeline position.
+    for a_ in animations:
+        a_["syncWith"] = []
+    for a_ in animations:
+        if a_.get("group") != "car" or not a_.get("compatible"):
+            continue
+        ds_a = a_.get("doorSides") or {}
+        if ds_a.get("L") or ds_a.get("R"):
+            continue
+        if int(a_.get("frames") or 0) < 8:
+            continue
+        sa = {b for b in (a_.get("activeBones") or []) if not _is_aux_anim_bone(b)}
+        if not sa:
+            continue
+        for b_ in animations:
+            if b_ is a_ or b_.get("group") != "car" or not b_.get("compatible"):
+                continue
+            ds_b = b_.get("doorSides") or {}
+            if ds_b.get("L") or ds_b.get("R"):
+                continue
+            if int(b_.get("frames") or 0) != int(a_.get("frames") or 0) or b_.get("fps") != a_.get("fps"):
+                continue
+            sb = {x for x in (b_.get("activeBones") or []) if not _is_aux_anim_bone(x)}
+            if sb and not (sa & sb):
+                a_["syncWith"].append(b_["id"])
 
     # Resolve animation conventions (absolute tracks / rotation handedness) once per car
     anim_part_paths = []
@@ -2621,7 +2728,7 @@ def build_manifest(car, workspace=None):
             "head": {"color": "#f4f7ff", "redundant": _fx_source["head"] == "missing", **_light_adj},
             "tail": {"color": "#ff2a1a", "redundant": _fx_source["tail"] == "missing", **_light_adj},
             "reverse": {"color": "#ffffff"},
-            "interior": {"color": "#ffd8a8", "invert": False},
+            "interior": {"color": "#ffd8a8", "invert": True},
             "beam": {"source": 160.0, "ratio": 0.70, "angle": 25.0},
         },
         "underglow": {
@@ -2655,6 +2762,8 @@ def build_manifest(car, workspace=None):
             "staggered": staggered,
             "rear": rear_dims,
             "brakeScale": 1.0,
+            "brakeDiscScale": 1.0,
+            "brakeCaliperScale": 1.0,
             "rideHeightFront": 0,
             "rideHeightRear": 0,
             "groundPlace": True,

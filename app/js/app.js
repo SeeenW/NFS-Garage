@@ -13,6 +13,8 @@ const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&':
 const fmtInt = (n) => Number(n || 0).toLocaleString('en-US');
 const fmt1 = (n) => (Math.round(Number(n) * 10) / 10).toFixed(1);
 const encPath = (rel) => '/files/' + String(rel).split('/').map(encodeURIComponent).join('/');
+// suffix shown in animation pickers: synchronized multi-part actions and 2-frame instant state swaps
+const animOptTag = (a) => `${a && a.syncWith && a.syncWith.length ? '（组合）' : ''}${a && a.frames && a.frames <= 3 ? '（瞬时切换）' : ''}`;
 
 // Smooth soft shadows: swap three.js' fixed 17-tap PCF pattern (which shows blocky / dotted
 // penumbrae at large radii) for a per-pixel rotated 16-tap Vogel disk. Same cost, far smoother
@@ -210,6 +212,12 @@ function enhanceSections(body) {
   S.secOpen = S.secOpen || {};
   body.querySelectorAll(':scope > .section').forEach((sec, i) => {
     const head = sec.querySelector(':scope > .section-head'); if (!head) return;
+    if (sec.classList.contains('no-collapse')) {
+      // e.g. SAVED BUILDS: always visible, no collapse toggle
+      sec.classList.remove('sec-collapsed');
+      const oldBtn = head.querySelector(':scope > .sec-toggle'); if (oldBtn) oldBtn.remove();
+      return;
+    }
     const titleEl = head.querySelector('.section-title');
     const title = ((titleEl && titleEl.textContent) || ('section-' + i)).replace(/\s+/g, ' ').trim();
     const key = `${S.tab || 'parts'}::${title}::${i}`;
@@ -389,7 +397,7 @@ function ensureLightsCfg() {
   };
   const inSrc = (src.interior && typeof src.interior === 'object') ? src.interior : {};
   const inDef = (def.interior && typeof def.interior === 'object') ? def.interior : {};
-  S.cfg.lights.interior.invert = typeof inSrc.invert === 'boolean' ? inSrc.invert : !!inDef.invert;
+  S.cfg.lights.interior.invert = typeof inSrc.invert === 'boolean' ? inSrc.invert : (inDef.invert !== undefined ? !!inDef.invert : true);
   return S.cfg.lights;
 }
 const UG_ZONES = ['front', 'rear', 'left', 'right'];
@@ -862,6 +870,7 @@ class Viewer {
     this.rigRoot.name = 'anim-rig';
     this.scene.add(this.rigRoot);
     this.skinnedParts = [];
+    this._glassMeshes = [];
     this.wheelRigs = [];
     this.animCache = new Map();
     this.rootRig = null;
@@ -946,6 +955,10 @@ class Viewer {
     addBox(3.6, 2.2, 1.6, '#e6edf5', [7.0, 1.6, 2.6], [0, -Math.PI * 0.38, 0]);
     // small front-top accent strip for hood highlight separation
     addBox(3.2, 0.55, 2.6, '#ffffff', [-1.2, 5.6, 4.4], [Math.PI * 0.32, 0.15, 0]);
+    // slim overhead light tubes: long liquid-like highlight streaks across roof / hood / shoulders,
+    // the signature cue that makes a clearcoat read as wet glossy lacquer instead of matte film
+    addBox(8.6, 0.50, 9.0, '#ffffff', [0.4, 6.7, 2.7], [Math.PI / 2, 0, 0]);
+    addBox(8.6, 0.36, 4.6, '#e8f0ff', [0.2, 6.3, -3.5], [Math.PI / 2, 0, 0.06]);
     // faint floor bounce
     addBox(12, 12, 0.42, '#aab8cc', [0, -0.6, 0], [-Math.PI / 2, 0, 0]);
     const pmrem = new THREE.PMREMGenerator(this.renderer);
@@ -1487,6 +1500,7 @@ class Viewer {
       this.camera.clearViewOffset();
     }
     this.camera.updateProjectionMatrix();
+    this._sortGlass();
     r.setRenderTarget(this.rt);
     r.clear();
     r.render(this.scene, this.camera);
@@ -1845,8 +1859,12 @@ class Viewer {
     const cc = Math.max(0, Math.min(1, num(p.clearcoat, 0.85)));
     const ccr = Math.max(0.01, Math.min(1, num(p.clearcoatRoughness, 0.06)));
     mat.clearcoat = cc;
-    // thicker lacquer feel: sharper clear reflection, stronger environment mirror, slightly deeper base
-    mat.clearcoatRoughness = Math.max(0.012, ccr * 0.55);
+    // wet-look lacquer: very sharp coat reflections (shader lowers Three's 0.0525 roughness floor),
+    // stronger environment mirror, slightly deeper/richer base colour
+    mat.clearcoatRoughness = Math.max(0.01, Math.min(0.6, ccr * 0.45));
+    if (type === 'metallic' || type === 'chameleon') mat.metalness = Math.min(1, mat.metalness + 0.07);
+    else if (type === 'pearl') mat.metalness = Math.min(1, mat.metalness + 0.04);
+    if (type !== 'matte') mat.roughness = Math.max(0.02, mat.roughness * 0.86);
     mat.ior = 1.55;
     mat.specularIntensity = 1.0;
     mat.sheen = 0; mat.sheenRoughness = 0.35; mat.iridescence = 0; mat.iridescenceIOR = 1.4;
@@ -1864,9 +1882,9 @@ class Viewer {
       pf.uFlakeColor.value.set(p.color || '#ffffff').lerp(new THREE.Color('#ffffff'), 0.42);
     }
     if (mat.userData._paintType !== type) { mat.userData._paintType = type; mat.needsUpdate = true; }
-    mat.envMapIntensity = 1.04 + 0.34 * cc;
+    mat.envMapIntensity = 1.25 + 0.95 * cc;
     const baseCol = new THREE.Color(p.color || '#c0392b');
-    mat.color.copy(baseCol).multiplyScalar(1 - 0.045 * cc);
+    mat.color.copy(baseCol).multiplyScalar(1 - 0.105 * cc);
   }
 
   paintMaterial(name) {
@@ -1888,6 +1906,14 @@ class Viewer {
         .replace('#include <common>', '#include <common>\nvarying vec3 vFlakePos;')
         .replace('#include <project_vertex>', 'vFlakePos = (modelMatrix * vec4(transformed, 1.0)).xyz;\n#include <project_vertex>');
       let fs = shader.fragmentShader;
+      // Wet-look clearcoat: Three clamps coat roughness at 0.0525 and fixes coat F0 to 0.04, which
+      // reads as a satin film rather than a glossy lacquer.  Sharpen + strengthen the coat layer
+      // (crisp environment reflections + highlight streaks) while keeping the base coat intact.
+      fs = fs.replace('#include <lights_physical_fragment>', [
+        '#include <lights_physical_fragment>',
+        'material.clearcoatF0 = vec3( 0.072 );',
+        'material.clearcoatRoughness = max( material.clearcoatRoughness, 0.016 );',
+      ].join('\n'));
       fs = fs.replace('#include <common>', '#include <common>\nuniform float uFlake; uniform float uFlakeSize; uniform vec3 uFlakeColor; varying vec3 vFlakePos;');
       fs = fs.replace('#include <normal_fragment_maps>', [
         '#include <normal_fragment_maps>',
@@ -1908,7 +1934,7 @@ class Viewer {
         '  float dotMask = 1.0 - smoothstep(0.12, 0.5, length(f3));',
         '  sp *= (0.45 + 0.55 * dotMask);',
         '  vec3 jit = normalize(vec3(h2 - 0.5, h3 - 0.5, h1 - 0.5) + vec3(0.0001));',
-        '  normal = normalize(normal + jit * (0.02 + 0.07 * sp) * uFlake);',
+        '  normal = normalize(normal + jit * (0.008 + 0.034 * sp) * uFlake);',
         '  flakeGlint = sp * mix(0.55, 1.0, lodFade);',
         '}',
       ].join('\n'));
@@ -1916,13 +1942,13 @@ class Viewer {
         'if (uFlake > 0.001 && flakeGlint > 0.001) {',
         '  vec3 vdG = normalize(vViewPosition);',
         '  float vf = pow(clamp(1.0 - abs(dot(vdG, normal)), 0.0, 1.0), 1.6);',
-        '  outgoingLight += uFlakeColor * (flakeGlint * (0.03 + 0.38 * vf) * uFlake * 0.26);',
+        '  outgoingLight += uFlakeColor * (flakeGlint * (0.02 + 0.28 * vf) * uFlake * 0.24);',
         '}',
         '#include <opaque_fragment>',
       ].join('\n'));
       shader.fragmentShader = fs;
     };
-    mat.customProgramCacheKey = () => 'paintflake-v2';
+    mat.customProgramCacheKey = () => 'paintflake-v4';
     this.paintMats.set(name, mat);
     const p = (this.paintCfg && this.paintCfg[name]) || null;
     if (p) this._configurePaint(mat, p);
@@ -2220,6 +2246,74 @@ class Viewer {
     return mesh;
   }
 
+  _glassMeta(mesh) {
+    const geo = mesh.geometry, pos = geo.attributes.position, ia = geo.index;
+    let sx = 0, sy = 0, sz = 0, cnt = 0;
+    if (ia) {
+      const step = Math.max(1, Math.floor(ia.count / 240));
+      for (let i = 0; i < ia.count; i += step) { const vi = ia.getX(i); sx += pos.getX(vi); sy += pos.getY(vi); sz += pos.getZ(vi); cnt++; }
+    } else {
+      const step = Math.max(1, Math.floor(pos.count / 240));
+      for (let i = 0; i < pos.count; i += step) { sx += pos.getX(i); sy += pos.getY(i); sz += pos.getZ(i); cnt++; }
+    }
+    mesh.userData._glassLocalCenter = new THREE.Vector3(cnt ? sx / cnt : 0, cnt ? sy / cnt : 0, cnt ? sz / cnt : 0);
+  }
+
+  _splitGlassMesh(mesh, parent) {
+    const geo = mesh.geometry;
+    if (!geo || !geo.attributes || !geo.attributes.position) return [mesh];
+    const pos = geo.attributes.position, n = pos.count, ia = geo.index;
+    const triCount = ia ? Math.floor(ia.count / 3) : Math.floor(n / 3);
+    if (triCount < 2) { this._glassMeta(mesh); return [mesh]; }
+    const uf = new Int32Array(n); for (let i = 0; i < n; i++) uf[i] = i;
+    const find = (x) => { let r = x; while (uf[r] !== r) r = uf[r]; while (uf[x] !== r) { const p = uf[x]; uf[x] = r; x = p; } return r; };
+    const union = (a, b) => { a = find(a); b = find(b); if (a !== b) uf[b] = a; };
+    const vid = (t, k) => ia ? ia.getX(t * 3 + k) : t * 3 + k;
+    for (let t = 0; t < triCount; t++) { const a = vid(t, 0), b = vid(t, 1), c = vid(t, 2); union(a, b); union(b, c); }
+    const groups = new Map();
+    for (let t = 0; t < triCount; t++) { const r = find(vid(t, 0)); let g = groups.get(r); if (!g) { g = []; groups.set(r, g); } g.push(t); }
+    if (groups.size <= 1) { this._glassMeta(mesh); return [mesh]; }
+    const parts = [], mat = mesh.matrix.clone(), ud = mesh.userData;
+    const par = mesh.parent || parent;
+    par.remove(mesh);
+    for (const tris of groups.values()) {
+      const arr = new (n > 65535 ? Uint32Array : Uint16Array)(tris.length * 3);
+      for (let k = 0; k < tris.length; k++) { const t = tris[k]; arr[k * 3] = vid(t, 0); arr[k * 3 + 1] = vid(t, 1); arr[k * 3 + 2] = vid(t, 2); }
+      const sub = new THREE.BufferGeometry();
+      for (const key of Object.keys(geo.attributes)) sub.setAttribute(key, geo.attributes[key]);
+      sub.setIndex(new THREE.BufferAttribute(arr, 1));
+      let m;
+      if (mesh.isSkinnedMesh) {
+        // keep the shared skeleton so door / body animations still carry the glass pane
+        m = new THREE.SkinnedMesh(sub, mesh.material);
+        m.bind(mesh.skeleton, mesh.bindMatrix);
+      } else {
+        m = new THREE.Mesh(sub, mesh.material);
+      }
+      m.matrixAutoUpdate = false; m.matrix.copy(mat);
+      m.castShadow = mesh.castShadow; m.receiveShadow = mesh.receiveShadow; m.frustumCulled = false;
+      m.userData = Object.assign({}, ud);
+      par.add(m);
+      this._glassMeta(m);
+      parts.push(m);
+    }
+    return parts;
+  }
+
+  _sortGlass() {
+    const list = this._glassMeshes;
+    if (!list || !list.length) return;
+    const cam = this.camera.position, tmp = new THREE.Vector3(), arr = [];
+    for (const m of list) {
+      if (!m || !m.visible) continue;
+      m.updateMatrixWorld();
+      tmp.copy(m.userData._glassLocalCenter || tmp.set(0, 0, 0)).applyMatrix4(m.matrixWorld);
+      arr.push([m, tmp.distanceToSquared(cam)]);
+    }
+    arr.sort((a, b) => b[1] - a[1]);   // farthest first (back-to-front blending)
+    for (let i = 0; i < arr.length; i++) arr[i][0].renderOrder = i;
+  }
+
   _addEntry(entry, matrix, parent, opts = {}) {
     const gspec = entry.matName && this.manifest && this.manifest.materials[entry.matName];
     const kind = gspec ? (gspec.kind || 'detail') : '';
@@ -2242,7 +2336,13 @@ class Viewer {
       mesh.frustumCulled = false;
       parent.add(mesh);
     }
-    if (isGlass) mesh.userData.glassMatName = entry.matName;
+    if (isGlass) {
+      mesh.userData.glassMatName = entry.matName;
+      // split merged glass panes into connected components and draw far -> near so overlapping
+      // windows (windshield vs. far side window) blend in the right order from every angle
+      const parts = this._splitGlassMesh(mesh, parent);
+      for (const pm of parts) this._glassMeshes.push(pm);
+    }
     if (kind === 'light') mesh.userData.lightMatName = entry.matName;
     if (kind === 'detail' && gspec.interiorEmissive) mesh.userData.interiorMatName = entry.matName;
     if (kind === 'paint') mesh.userData.paintMatName = entry.matName;
@@ -3025,6 +3125,7 @@ class Viewer {
     this.particles = [];
     this._flashLight = null; this.backfireFlash = 0; this.engineOn = false;
     this.skinnedParts = [];
+    this._glassMeshes = [];
     this.wheelRigs = [];
     this.doorStates = { L: null, R: null };
     if (this.tireShadowGroup) { this.tireShadowGroup.visible = false; for (const m of this.tireShadowGroup.children) m.visible = false; }
@@ -3459,6 +3560,16 @@ class Viewer {
     return parsed;
   }
 
+  async _loadSyncTwins(anim) {
+    if (!anim || !Array.isArray(anim.syncWith) || !anim.syncWith.length) return;
+    for (const tid of anim.syncWith) {
+      if (this.animCache.has(tid)) continue;
+      const ta = ((this.manifest && this.manifest.animations) || []).find((x) => x.id === tid);
+      if (!ta || ta.compatible === false) continue;
+      try { await this._loadParsedAnim(ta); } catch (e) { console.error(e); }
+    }
+  }
+
   animInfo() {
     const a = this.anim;
     return {
@@ -3473,6 +3584,7 @@ class Viewer {
     const token = (this._animToken = (this._animToken || 0) + 1);
     let parsed;
     try { parsed = await this._loadParsedAnim(anim); } catch (e) { console.error(e); toast('动画读取失败：' + e.message, 'err'); return false; }
+    await this._loadSyncTwins(anim);
     if (token !== this._animToken) return false;
     const dur = Math.max(0.1, parsed.duration);
     const reverse = !!opts.reverse;
@@ -3544,6 +3656,7 @@ class Viewer {
     if (!anim) return null;
     let parsed;
     try { parsed = await this._loadParsedAnim(anim); } catch (e) { console.error(e); toast('动画读取失败：' + e.message, 'err'); return null; }
+    await this._loadSyncTwins(anim);
     const dur = Math.max(0.1, parsed.duration);
     const reverse = !!opts.reverse;
     if (opts.stopPrimary !== false) this._stopPrimaryOnly();
@@ -3774,12 +3887,30 @@ class Viewer {
 
   _composePose(primaryFrameOverride) {
     this._resetBones();
+    const allAnims = (this.manifest && this.manifest.animations) || [];
+    const explicit = new Set();
+    if (this.anim && this.anim.anim) explicit.add(this.anim.anim.id);
+    for (const L of (this.layers || [])) if (L && L.anim && L.anim.id) explicit.add(L.anim.id);
+    const applyTwins = (anim, time) => {
+      if (!anim || !Array.isArray(anim.syncWith) || !anim.syncWith.length) return;
+      for (const tid of anim.syncWith) {
+        if (explicit.has(tid)) continue;                 // user already drives this one in its own slot
+        const tp = this.animCache.get(tid);
+        if (!tp) continue;
+        const ta = allAnims.find((x) => x.id === tid) || null;
+        this._applyTrackPose(tp, time, null, { anim: ta });
+      }
+    };
     if (this.anim && this.anim.parsed) {
       const fr = primaryFrameOverride != null ? primaryFrameOverride : this.anim.time * this.anim.fps;
-      this._applyTrackPose(this.anim.parsed, fr / Math.max(1, this.anim.fps), this.anim.sideFilter || null, { anim: this.anim.anim });
+      const tSec = fr / Math.max(1, this.anim.fps);
+      this._applyTrackPose(this.anim.parsed, tSec, this.anim.sideFilter || null, { anim: this.anim.anim });
+      applyTwins(this.anim.anim, tSec);
     }
     for (const L of (this.layers || [])) {
-      if (L && L.parsed) this._applyTrackPose(L.parsed, L.time, L.sideFilter || null, { anim: L.anim });
+      if (!L || !L.parsed) continue;
+      this._applyTrackPose(L.parsed, L.time, L.sideFilter || null, { anim: L.anim });
+      applyTwins(L.anim, L.time);
     }
     this._applyDoorsPoseOnly();
     this._applySteering();
@@ -4114,6 +4245,8 @@ function computeWheelPlan(m, cfg) {
   const tyre = w.tyres.find((o) => o.id === cfg.wheels.tyre);
   const brake = w.brakes.find((o) => o.id === cfg.wheels.brake);
   const disk = w.disk;
+  const discScaleMul = (Number.isFinite(Number(cfg.wheels.brakeDiscScale)) ? Number(cfg.wheels.brakeDiscScale) : (Number(cfg.wheels.brakeScale) || 1));
+  const caliperScaleMul = (Number.isFinite(Number(cfg.wheels.brakeCaliperScale)) ? Number(cfg.wheels.brakeCaliperScale) : (Number(cfg.wheels.brakeScale) || 1));
   if (!hub || !tyre) return null;
   const centers = manualOn ? manualWheelCenters(manual) : w.centers;
   const corners = {};
@@ -4149,7 +4282,8 @@ function computeWheelPlan(m, cfg) {
     const widthM = dims.width / 1000;
     const hubRad = rimR / hOuter;
     const wScale = widthM / tw;
-    const bs = hubRad * (cfg.wheels.brakeScale || 1.0);
+    const bsDisc = hubRad * discScaleMul;
+    const bsCaliper = hubRad * caliperScaleMul;
     const rideM = axle === 'front' ? rideF : rideR;
     // Stock hub bone position + suspension (vertical) + body-kit track + user hub offset.
     // Lateral + = outward; hub+tyre and brake+disk use independent lateral offsets.
@@ -4173,8 +4307,8 @@ function computeWheelPlan(m, cfg) {
         path: tyre.paths[corner],
         remap: { innerNatural: tInner, outerNatural: tOuter, innerTarget: rimR, outerTarget: outerR, widthScale: wScale },
       },
-      disk: { path: disk ? (corner[1] === 'L' ? disk.L : disk.R) : null, scale: [bs, bs, 1.0] },
-      brake: { path: brake ? brake.paths[corner] : null, scale: [bs, bs, bs] },
+      disk: { path: disk ? (corner[1] === 'L' ? disk.L : disk.R) : null, scale: [bsDisc, bsDisc, 1.0] },
+      brake: { path: brake ? brake.paths[corner] : null, scale: [bsCaliper, bsCaliper, bsCaliper] },
     };
   }
   const contacts = [];
@@ -4212,6 +4346,8 @@ function setDimsFromParts(cfg) {
   cfg.wheels.rear = diff ? r : clone(f);
   cfg.wheels.staggered = diff;
   cfg.wheels.brakeScale = 1.0;
+  cfg.wheels.brakeDiscScale = 1.0;
+  cfg.wheels.brakeCaliperScale = 1.0;
   cfg.wheels.rideHeightFront = 0;
   cfg.wheels.rideHeightRear = 0;
   for (const k of OFFSET_KEYS) cfg.wheels[k] = 0;
@@ -4490,7 +4626,9 @@ function summarize(cfg = S.cfg) {
     if (wh.tyre !== dw.tyre) { parts.push(tyre.label); changes.push('tyre'); }
     if (wh.brake !== dw.brake) changes.push('brake');
     const key = (x) => `${x.rim}|${x.width}|${x.aspect}`;
-    const dimChanged = key(wh.front) !== key(dw.front) || (wh.staggered && key(wh.rear) !== key(dw.rear)) || !!wh.staggered !== !!dw.staggered || (wh.brakeScale || 1) !== 1;
+    const dimChanged = key(wh.front) !== key(dw.front) || (wh.staggered && key(wh.rear) !== key(dw.rear)) || !!wh.staggered !== !!dw.staggered
+      || Math.abs((wh.brakeDiscScale == null ? (wh.brakeScale || 1) : wh.brakeDiscScale) - 1) > 1e-6
+      || Math.abs((wh.brakeCaliperScale == null ? (wh.brakeScale || 1) : wh.brakeCaliperScale) - 1) > 1e-6;
     if (dimChanged) {
       const f = wh.front, r = wh.rear;
       let txt = `前 ${tireSpec(f)} · 外径 ${f.outer.toFixed(2)}″`;
@@ -4594,7 +4732,9 @@ function summarize(cfg = S.cfg) {
   const isStock = partsSame
     && (cfg.paint || '').toLowerCase() === (d.paint || '').toLowerCase()
     && wh.hub === dw.hub && wh.tyre === dw.tyre && wh.brake === dw.brake
-    && !!wh.staggered === !!dw.staggered && dimsSame && (wh.brakeScale || 1) === 1 && platesSame
+    && !!wh.staggered === !!dw.staggered && dimsSame
+    && Math.abs((wh.brakeDiscScale == null ? (wh.brakeScale || 1) : wh.brakeDiscScale) - 1) < 1e-6
+    && Math.abs((wh.brakeCaliperScale == null ? (wh.brakeScale || 1) : wh.brakeCaliperScale) - 1) < 1e-6 && platesSame
     && !rideChanged && !groundChanged && !offsetsChanged && !glassChanged.length
     && !wmChanged && !saChanged && !plateAdjChanged
     && !paintsChanged && !lightsChanged && !ugChanged && !exChanged && !steerChanged && !alphaChanged;
@@ -4979,7 +5119,7 @@ function lightsSectionHTML() {
       <div class="light-card">
         <div class="light-card-head"><div class="light-card-title">倒车灯 <small>TEX_Light_Mask B 通道</small></div><div class="fp-kv"><button class="link-btn" data-reset-lights-simple="1">恢复默认</button>${colorInputHTML('lights.reverse.color', lc.reverse.color, '倒车灯颜色')}</div></div>
         <div class="light-card-head" style="margin-top:9px"><div class="light-card-title">内饰氛围灯 <small>TEX_Details_INT_D 自身颜色 · TEX_Details_INT_ARM.R 发光强度</small></div></div>
-        <label class="check-row" style="padding:7px 0"><input type="checkbox" id="interiorInvertToggle" ${lc.interior && lc.interior.invert ? 'checked' : ''}/><span>反色强度遮罩（ARM.R 反相）<small>部分车辆的 ARM 打包贴图是反色的（黑 = 发光、白 = 不发光），勾选后按 255 − R 作为发光强度，避免座椅等不该亮的地方发亮。</small></span></label>
+        <label class="check-row" style="padding:7px 0"><input type="checkbox" id="interiorInvertToggle" ${lc.interior && lc.interior.invert ? 'checked' : ''}/><span>反色强度遮罩（ARM.R 反相）<small>绝大多数车辆的 ARM 打包贴图是反色的（黑 = 发光、白 = 不发光），默认开启：按 255 − R 作为发光强度，避免座椅等不该亮的地方发亮；个别车辆若明暗相反可在此关闭。</small></span></label>
         <p class="section-note" style="margin-top:6px">内饰灯不调色：直接把 <code>TEX_Details_INT_D</code> 的自身颜色作为自发光贴图，并用 <code>TEX_Details_INT_ARM</code> 的 <b>R 通道</b>作为发光强度遮罩（白 = 全亮、黑 = 不亮、灰度 = 亮度细节），无额外灯具；若该贴图反色可勾选上方「反色强度遮罩」。开 / 关由「场景设置 → 车灯控制」或面板上方开关控制，默认关闭。预览与 Blender 导出共用该设置。</p>
       </div>
       <div class="light-card">
@@ -5293,9 +5433,10 @@ function wheelsHTML() {
       ${dimsCardHTML('front')}
       ${wh.staggered ? dimsCardHTML('rear') : ''}
       <div class="dims-card" style="margin-top:2px">
-        <div class="dims-head"><div class="dims-title">刹车盘 / 卡钳<span>BRAKE SCALE</span></div><div class="dims-mini" data-out="global-brakeScale">${Math.round((wh.brakeScale || 1) * 100)}%</div></div>
-        <div class="slider-row" style="margin-top:6px"><div class="slider-lab">随轮缩放</div><input class="slider" type="range" data-scope="global" data-key="brakeScale" min="0.8" max="1.35" step="0.01" value="${wh.brakeScale || 1}" style="--fill:${Math.max(0, Math.min(100, (((wh.brakeScale || 1) - 0.8) / 0.55) * 100))}%" /><div class="slider-val">${Math.round((wh.brakeScale || 1) * 100)}%</div></div>
-        <p class="section-note" style="margin-top:8px">刹车盘与卡钳默认跟随轮毂直径等比缩放；此滑杆可额外微调（100% 为匹配状态）。</p>
+        <div class="dims-head"><div class="dims-title">刹车盘 / 卡钳<span>BRAKE SCALE</span></div></div>
+        <div class="slider-row" style="margin-top:6px"><div class="slider-lab">刹车盘</div><input class="slider" type="range" data-scope="global" data-key="brakeDiscScale" min="0.6" max="1.6" step="0.01" value="${wh.brakeDiscScale == null ? (wh.brakeScale || 1) : wh.brakeDiscScale}" style="--fill:${Math.max(0, Math.min(100, ((((wh.brakeDiscScale == null ? (wh.brakeScale || 1) : wh.brakeDiscScale)) - 0.6) / 1.0) * 100))}%" /><div class="slider-val" data-out="global-brakeDiscScale">${Math.round((wh.brakeDiscScale == null ? (wh.brakeScale || 1) : wh.brakeDiscScale) * 100)}%</div></div>
+        <div class="slider-row" style="margin-top:4px"><div class="slider-lab">卡钳</div><input class="slider" type="range" data-scope="global" data-key="brakeCaliperScale" min="0.6" max="1.6" step="0.01" value="${wh.brakeCaliperScale == null ? (wh.brakeScale || 1) : wh.brakeCaliperScale}" style="--fill:${Math.max(0, Math.min(100, ((((wh.brakeCaliperScale == null ? (wh.brakeScale || 1) : wh.brakeCaliperScale)) - 0.6) / 1.0) * 100))}%" /><div class="slider-val" data-out="global-brakeCaliperScale">${Math.round((wh.brakeCaliperScale == null ? (wh.brakeScale || 1) : wh.brakeCaliperScale) * 100)}%</div></div>
+        <p class="section-note" style="margin-top:8px">刹车盘与卡钳分别跟随轮毂直径等比缩放，可各自独立微调（100% 为匹配状态）：例如个别车型卡钳偏小或刹车盘偏大时，可单独修正而不影响另一方。</p>
       </div>
       ${offsetCardHTML()}
       ${rideCardHTML()}
@@ -5456,7 +5597,7 @@ function presetsHTML() {
       </div>
       <p class="section-note" style="margin-top:8px">配装保存在本工具 <code>configs/</code> 目录。同名保存会覆盖旧存档；导出的 JSON 可发给别人或在其他电脑导入。</p>
     </div>
-    <div class="section">
+    <div class="section no-collapse">
       <div class="section-head"><div><div class="section-title"><span class="idx">SAVED BUILDS</span>${esc(S.manifest.car.name)} 的配装</div><span class="paint-hex">${list.length} 个</span></div></div>
       ${items}
       <p class="section-note" style="margin-top:8px">每套配装右侧的「设为默认」会把该存档标记为这台车的默认配装：下次切换到这台车或刷新页面时会自动读取它（同时只能有一套默认配装，可随时取消）。</p>
@@ -5793,6 +5934,18 @@ function onSliderInput(e) {
       scheduleRebuild();
       return;
     }
+    if (key === 'brakeDiscScale' || key === 'brakeCaliperScale') {
+      const bv = Math.round(Math.max(0.6, Math.min(1.6, parseFloat(inp.value) || 1)) * 100) / 100;
+      w[key] = bv;
+      inp.style.setProperty('--fill', Math.max(0, Math.min(100, ((bv - 0.6) / 1.0) * 100)) + '%');
+      const bo = $(`[data-out="global-${key}"]`); if (bo) bo.textContent = Math.round(bv * 100) + '%';
+      const rowVal = inp.closest('.slider-row') ? inp.closest('.slider-row').querySelector('.slider-val') : null;
+      if (rowVal) rowVal.textContent = Math.round(bv * 100) + '%';
+      S.presetId = null;
+      updateMeta();
+      scheduleRebuild();
+      return;
+    }
     w.brakeScale = Math.round(parseFloat(inp.value) * 100) / 100;
     inp.style.setProperty('--fill', Math.max(0, Math.min(100, ((w.brakeScale - 0.8) / 0.55) * 100)) + '%');
     const bo = $('[data-out="global-brakeScale"]'); if (bo) bo.textContent = Math.round(w.brakeScale * 100) + '%';
@@ -5869,7 +6022,7 @@ async function onPanelClick(e) {
   }
   if (t.closest('[data-reset-lights-simple]')) {
     const lc = ensureLightsCfg();
-    lc.reverse = { color: '#ffffff' }; lc.interior = { color: '#ffd8a8', invert: false };
+    lc.reverse = { color: '#ffffff' }; lc.interior = { color: '#ffd8a8', invert: true };
     S.presetId = null; S.viewer.syncLighting(S.cfg, S.scene.lights); renderPanel(); updateMeta(); return;
   }
   if (t.closest('[data-reset-underglow]')) {
@@ -6476,6 +6629,10 @@ async function loadPreset(id, opts = {}) {
   S.cfg.wheels.staggered = !!pw.staggered;
   S.cfg.wheels.rear = ensureDims(pw.rear || pw.front || S.cfg.wheels.front);
   if (typeof pw.brakeScale === 'number') S.cfg.wheels.brakeScale = pw.brakeScale;
+  if (typeof pw.brakeDiscScale === 'number') S.cfg.wheels.brakeDiscScale = pw.brakeDiscScale;
+  else if (typeof pw.brakeScale === 'number') S.cfg.wheels.brakeDiscScale = pw.brakeScale;
+  if (typeof pw.brakeCaliperScale === 'number') S.cfg.wheels.brakeCaliperScale = pw.brakeCaliperScale;
+  else if (typeof pw.brakeScale === 'number') S.cfg.wheels.brakeCaliperScale = pw.brakeScale;
   const numRide = (v, fb) => (v === undefined || v === null || v === '' || !Number.isFinite(Number(v))) ? fb : Math.max(-80, Math.min(80, Math.round(Number(v))));
   const legacyRide = numRide(pw.rideHeight, null);   // old single-value presets -> both axles
   S.cfg.wheels.rideHeightFront = numRide(pw.rideHeightFront, legacyRide === null ? 0 : legacyRide);
@@ -6823,7 +6980,7 @@ function setupAnimBar(m) {
   const car = anims.filter((a) => a.group === 'car');
   const common = anims.filter((a) => a.group === 'common');
   let html = '<option value="">静态预览（不播放）</option>';
-  if (car.length) html += `<optgroup label="车辆动画 · ${car.length}">` + car.map((a) => `<option value="${esc(a.id)}">${esc(a.label)} · ${a.frames} 帧</option>`).join('') + '</optgroup>';
+  if (car.length) html += `<optgroup label="车辆动画 · ${car.length}">` + car.map((a) => `<option value="${esc(a.id)}">${esc(a.label)}${animOptTag(a)} · ${a.frames} 帧</option>`).join('') + '</optgroup>';
   if (common.length) html += `<optgroup label="通用展示动画 · ${common.length}（实验性）">` + common.map((a) => `<option value="${esc(a.id)}">${esc(a.label)}</option>`).join('') + '</optgroup>';
   sel.innerHTML = html;
   sel.value = '';
@@ -7162,7 +7319,7 @@ function animSlotsHTML() {
   return slots.map((sl, i) => {
     const key = 'slot:' + sl.id;
     const playing = S.viewer && S.viewer.layerPlaying ? S.viewer.layerPlaying(key) : false;
-    const opts = ['<option value="">选择动画…</option>', ...anims.map((a) => `<option value="${esc(a.id)}" ${sl.animId === a.id ? 'selected' : ''}>${esc(a.label)}${a.group === 'common' ? ' · 通用' : ''}</option>`)].join('');
+    const opts = ['<option value="">选择动画…</option>', ...anims.map((a) => `<option value="${esc(a.id)}" ${sl.animId === a.id ? 'selected' : ''}>${esc(a.label)}${animOptTag(a)}${a.group === 'common' ? ' · 通用' : ''}</option>`)].join('');
     return `<div class="slot-anim-row" data-slot-row="${esc(sl.id)}">
       <div class="slot-anim-idx">${i + 1}</div>
       <select class="fp-select slot-anim-sel" data-slot-anim="${esc(sl.id)}">${opts}</select>
@@ -7183,7 +7340,7 @@ function renderScenePanel() {
   const ls = sc.lights;
   const doorL = doorAnimFor('L'), doorR = doorAnimFor('R');
   const animList = S.availableAnims || [];
-  const animOpts = ['<option value="">静态预览（不播放）</option>', ...animList.map((a) => `<option value="${esc(a.id)}" ${S.currentAnimId === a.id ? 'selected' : ''}>${esc(a.label)} · ${a.frames} 帧</option>`)].join('');
+  const animOpts = ['<option value="">静态预览（不播放）</option>', ...animList.map((a) => `<option value="${esc(a.id)}" ${S.currentAnimId === a.id ? 'selected' : ''}>${esc(a.label)}${animOptTag(a)} · ${a.frames} 帧</option>`)].join('');
   const exhaustReady = info.exhaust.ready;
   const ugReady = !!(ug.installed && info.underglow.ready && Object.values(ug.zones || {}).some(Boolean));
   const lightBtn = (key, label, on, sub, color) => {
@@ -7234,7 +7391,7 @@ function renderScenePanel() {
         <button class="fp-mini" data-slot-stop="1">■ 全部停止</button>
         <button class="fp-mini" data-slot-reset="1" title="清空所有槽位">清空槽位</button>
       </div>
-      <p class="fp-note">每个槽位控制一处动画（例如左车门、右车门、尾翼 / 空气刹车）。点击槽位右侧「播放」可与其他槽位同时叠加播放（各自动画只驱动自己的骨骼）；「连续播放」会按槽位从上到下的顺序，等上一段播完再自动播下一段，避免相互冲突。</p>
+      <p class="fp-note">每个槽位控制一处动画（例如左车门、右车门、尾翼 / 空气刹车）。点击槽位右侧「播放」可与其他槽位同时叠加播放（各自动画只驱动自己的骨骼）；「连续播放」会按槽位从上到下的顺序，等上一段播完再自动播下一段，避免相互冲突。标注「组合」的动画表示由多段同帧数的动画配合完成（如敞篷软顶 + 后舱盖），播放时会自动同步驱动全部伴随动画。</p>
     </div>
 
     <div class="fp-sec">
